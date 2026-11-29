@@ -1,0 +1,65 @@
+package mini.pic
+
+import java.io.File
+import java.io.IOException
+
+internal enum class AlbumEditResult { DONE, CONFLICT, FAILED }
+
+internal fun validAlbumFolderName(name: String): Boolean =
+    name.isNotBlank() && name != "." && name != ".." &&
+        name.none { it.code < 32 || it in "\\/:*?\"<>|" }
+
+internal fun hasHiddenPathComponent(path: String): Boolean =
+    path.split('/').any { it.startsWith('.') }
+
+/** Remap only a whole directory path or its descendants, never a shared name prefix. */
+internal fun relocatedAlbumPath(path: String, source: String, destination: String?): String? = when {
+    path == source || path.startsWith(source + File.separator) ->
+        destination?.plus(path.removePrefix(source))
+    else -> path
+}
+
+internal class AlbumFolders(private val storage: File) {
+    val pictures: File get() = File(storage, "Pictures")
+
+    fun canEdit(source: File): Boolean = relativeFolderPath(storage, source)?.isNotEmpty() == true
+
+    fun canMoveToPictures(source: File): Boolean {
+        val relative = relativeFolderPath(pictures, source)
+        return canEdit(source) && relative == null
+    }
+
+    fun change(source: File, destination: File?): AlbumEditResult = try {
+        changeChecked(source, destination)
+    } catch (_: IOException) {
+        AlbumEditResult.FAILED
+    } catch (_: SecurityException) {
+        AlbumEditResult.FAILED
+    }
+
+    private fun changeChecked(source: File, destination: File?): AlbumEditResult {
+        if (!canEdit(source) || !source.isDirectory || !isDirectEntry(source)) return AlbumEditResult.FAILED
+        if (destination == null) {
+            return if (deleteTree(source)) AlbumEditResult.DONE else AlbumEditResult.FAILED
+        }
+        if (!validAlbumFolderName(destination.name) || !canEdit(destination) ||
+            relocatedAlbumPath(destination.canonicalPath, source.canonicalPath, null) == null ||
+            !isDirectEntry(destination)) return AlbumEditResult.FAILED
+        val parent = destination.parentFile ?: return AlbumEditResult.FAILED
+        if (destination.exists()) return AlbumEditResult.CONFLICT
+        if (!parent.isDirectory && (parent != pictures || !parent.mkdir())) return AlbumEditResult.FAILED
+        return if (source.renameTo(destination)) AlbumEditResult.DONE
+        else if (destination.exists()) AlbumEditResult.CONFLICT else AlbumEditResult.FAILED
+    }
+
+    private fun isDirectEntry(file: File): Boolean =
+        file.canonicalFile == File(file.parentFile!!.canonicalFile, file.name)
+
+    private fun deleteTree(entry: File): Boolean {
+        if (entry.isDirectory && isDirectEntry(entry)) {
+            val children = entry.listFiles() ?: return false
+            for (child in children) if (!deleteTree(child)) return false
+        }
+        return entry.delete()
+    }
+}

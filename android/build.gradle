@@ -5,5 +5,38 @@ buildscript {
         classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.20'
     }
 }
-allprojects { repositories { google(); mavenCentral() } }
+// Extract the supplied Maven publication into Gradle's project cache.
+def archive = file('gradle/miniui-0.1.0-maven.zip')
+def digest = java.security.MessageDigest.getInstance('SHA-256').digest(archive.bytes).encodeHex().toString()
+def cache = file('.gradle/miniui')
+def publication = new File(cache, digest)
+if (!publication.isDirectory()) {
+    cache.mkdirs()
+    def staging = java.nio.file.Files.createTempDirectory(cache.toPath(), 'extract-').toFile()
+    try {
+        copy {
+            from zipTree(archive)
+            include 'maven/mini/ui/**'
+            into staging
+        }
+        try {
+            java.nio.file.Files.move(staging.toPath(), publication.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } catch (java.io.IOException e) {
+            if (!publication.isDirectory()) throw e
+        }
+    } finally {
+        delete staging
+    }
+}
+
+allprojects {
+    repositories {
+        exclusiveContent {
+            forRepository { maven { url = new File(publication, 'maven').toURI() } }
+            filter { includeGroup('mini.ui') }
+        }
+        google()
+        mavenCentral()
+    }
+}
 

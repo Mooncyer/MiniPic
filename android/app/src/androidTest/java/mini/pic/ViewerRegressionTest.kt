@@ -129,7 +129,7 @@ class ViewerRegressionTest {
         await { field("viewerTransitionDirection") == 0 }
         main {
             dispatchScroll(MotionEvent.AXIS_VSCROLL, -250f)
-            assertEquals(2, field("pendingViewerIndex"))
+            assertTrue(field("pendingViewerIndex") == 2 || field("viewerIndex") == 2)
         }
         awaitImage(2, pics)
     }
@@ -144,7 +144,9 @@ class ViewerRegressionTest {
     @Test fun rapidTouchSwipesAndCrownShareLatestTarget() {
         main {
             swipe()
+            assertEquals("First swipe", 1, field("pendingViewerIndex") ?: field("viewerIndex"))
             swipe()
+            assertEquals("Second swipe", 2, field("pendingViewerIndex") ?: field("viewerIndex"))
             dispatchScroll(MotionEvent.AXIS_VSCROLL, -250f)
             dispatchScroll(MotionEvent.AXIS_HSCROLL, 250f)
         }
@@ -160,6 +162,87 @@ class ViewerRegressionTest {
         }
         assertEquals(0, main { field("viewerIndex") })
         assertNull(main { field("pendingViewerIndex") })
+    }
+
+    @Test fun zoomedPhotoPagesOnlyAfterDraggingBeyondEitherEdge() {
+        main { show(pics, 2) }
+        awaitImage(2, pics)
+        fun zoomTall() = main {
+            photo().setImageSource(80, 480, 1, false)
+            photo().setPhotoRotation(0f)
+            photo().zoomBy((kotlin.math.ln(2f)) / .055f)
+        }
+        fun dragThroughEdge(up: Boolean, expected: Int) {
+            val h = main { photo().height }.toFloat()
+            val now = SystemClock.uptimeMillis()
+            fun y(fraction: Float) = if (up) h * fraction else h * (1f - fraction)
+            main {
+                touch(MotionEvent.ACTION_DOWN, now, y(.87f))
+                touch(MotionEvent.ACTION_MOVE, now, y(.42f))
+                assertEquals(0f, photo().translationY, .01f)
+                assertNull(field("pendingViewerIndex"))
+                touch(MotionEvent.ACTION_MOVE, now, y(.07f))
+            }
+            await { if (up) photo().translationY < -1f else photo().translationY > 1f }
+            main { touch(MotionEvent.ACTION_UP, now, y(.07f)) }
+            awaitImage(expected, pics)
+            await { field("viewerTransitionDirection") == 0 }
+        }
+        zoomTall()
+        dragThroughEdge(up = true, expected = 3)
+        zoomTall()
+        dragThroughEdge(up = false, expected = 2)
+    }
+
+    @Test fun zoomedPhotoReversingAtTheEdgeDoesNotPage() {
+        main { show(pics, 2) }
+        awaitImage(2, pics)
+        main {
+            photo().setImageSource(500, 80, 1, false)
+            photo().setPhotoRotation(90f)
+            photo().zoomBy(kotlin.math.ln(2f) / .055f)
+        }
+        val h = main { photo().height }.toFloat()
+        val now = SystemClock.uptimeMillis()
+        main {
+            touch(MotionEvent.ACTION_DOWN, now, h * .87f)
+            touch(MotionEvent.ACTION_MOVE, now, h * .07f)
+        }
+        await { photo().translationY < -1f }
+        main {
+            touch(MotionEvent.ACTION_MOVE, now, h * .2f)
+            touch(MotionEvent.ACTION_UP, now, h * .2f)
+            assertEquals(2, field("viewerIndex"))
+            assertNull(field("pendingViewerIndex"))
+        }
+        await { photo().translationY == 0f }
+    }
+
+    @Test fun edgeSwipeFollowsFingerAndCancelsCleanly() {
+        main { invoke("showAlbums") }
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        val width = main { root.width.toFloat() }
+        val height = main { root.height.toFloat() }
+        fun send(action: Int, down: Long, x: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, height * .5f, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { root.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        var now = SystemClock.uptimeMillis()
+        main {
+            send(MotionEvent.ACTION_DOWN, now, width - 3f)
+            send(MotionEvent.ACTION_MOVE, now, width * .60f)
+        }
+        await { root.getChildAt(0).translationX < -1f && field("page") == Page.ALBUMS }
+        main { send(MotionEvent.ACTION_CANCEL, now, width * .60f) }
+        await { root.getChildAt(0).translationX == 0f && root.childCount == 1 }
+        now = SystemClock.uptimeMillis()
+        main {
+            send(MotionEvent.ACTION_DOWN, now, width - 3f)
+            send(MotionEvent.ACTION_MOVE, now, width * .55f)
+            send(MotionEvent.ACTION_UP, now, width * .55f)
+        }
+        await { field("page") == Page.SETTINGS && root.childCount == 1 && root.getChildAt(0).translationX == 0f }
     }
 
     private fun touch(action: Int, time: Long, y: Float) {
@@ -394,16 +477,347 @@ class ViewerRegressionTest {
         }
     }
 
-    @Test fun settingsSliderPersistsAcrossRebuild() {
+    @Test fun settingsSliderPersistsUserInputAcrossRebuild() {
         val first = main { invoke("buildSettingsPage") as View }
         val slider = findSeekBar(first)
-        main { slider.progress = 12 }
-        assertEquals(12, slider.progress)
-        val saved = prefs.getFloat("crownSensitivity", 0f)
-        assertTrue(saved > .1f)
+        main {
+            fun press(keyCode: Int) {
+                assertTrue(slider.onKeyDown(keyCode, android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, keyCode)))
+            }
+            assertEquals(3, slider.progress)
+            repeat(3) { press(android.view.KeyEvent.KEYCODE_DPAD_LEFT) }
+            assertEquals(.1f, prefs.getFloat("crownSensitivity", 0f), .001f)
+            repeat(19) { press(android.view.KeyEvent.KEYCODE_DPAD_RIGHT) }
+            assertEquals(2f, prefs.getFloat("crownSensitivity", 0f), .001f)
+            repeat(7) { press(android.view.KeyEvent.KEYCODE_DPAD_LEFT) }
+            assertEquals(12, slider.progress)
+        }
+        assertEquals(1.3f, prefs.getFloat("crownSensitivity", 0f), .001f)
         val rebuilt = main { invoke("buildSettingsPage") as View }
         assertEquals(12, findSeekBar(rebuilt).progress)
     }
+
+    @Test fun warmedSettingsPageIsReusedAcrossNavigation() {
+        main { invoke("showAlbums") }
+        await { field("cachedSettingsPage") != null }
+        val settings = main { field("cachedSettingsPage") as View }
+        repeat(3) {
+            main { invoke("animateSlideToSettings") }
+            await { field("page") == Page.SETTINGS && field("animating") == false }
+            assertSame(settings, main { (field("stableRoot") as android.view.ViewGroup).getChildAt(0) })
+            main { activity.onBackPressed() }
+            await { field("page") == Page.ALBUMS }
+            assertNotNull(main { field("albumGrid") as? androidx.recyclerview.widget.RecyclerView })
+        }
+    }
+
+    @Test fun settingsEdgeBackContinuesWithCachedAlbumPage() {
+        main { invoke("showAlbums") }
+        await { field("cachedSettingsPage") != null }
+        main { invoke("animateSlideToSettings") }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        val width = main { root.width.toFloat() }
+        val height = main { root.height.toFloat() }
+        val down = SystemClock.uptimeMillis()
+        fun send(action: Int, x: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, height * .5f, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { root.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        main {
+            send(MotionEvent.ACTION_DOWN, 3f)
+            send(MotionEvent.ACTION_MOVE, width * .55f)
+            send(MotionEvent.ACTION_UP, width * .55f)
+        }
+        await { field("page") == Page.ALBUMS && field("animating") == false && root.childCount == 1 && root.getChildAt(0).translationX == 0f }
+        assertNull(main { field("cachedAlbumsPage") })
+        assertNotNull(main { field("albumGrid") as? androidx.recyclerview.widget.RecyclerView })
+    }
+
+    @Test fun settingsSystemBackInvalidatesTheOldEdgeGesture() {
+        main { invoke("showAlbums") }
+        await { field("cachedSettingsPage") != null }
+        main { invoke("animateSlideToSettings") }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        val width = main { root.width.toFloat() }
+        val height = main { root.height.toFloat() }
+        val down = SystemClock.uptimeMillis()
+        fun send(action: Int, x: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, height * .5f, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { root.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        main {
+            send(MotionEvent.ACTION_DOWN, 3f)
+            send(MotionEvent.ACTION_MOVE, width * .55f)
+        }
+        await { root.getChildAt(0).translationX > 1f }
+        main { activity.onBackPressed() }
+        val albumPage = main {
+            assertEquals(Page.ALBUMS, field("page"))
+            assertTrue(field("animating") as Boolean)
+            root.getChildAt(0)
+        }
+        main { send(MotionEvent.ACTION_CANCEL, width * .55f) }
+        main {
+            assertSame(albumPage, root.getChildAt(0))
+            assertTrue(field("animating") as Boolean)
+        }
+        await { field("animating") == false && root.getChildAt(0).translationX == 0f }
+    }
+
+    @Test fun homeAlbumSwitchPersistsAndFilteredEmptyStateSpansGrid() {
+        main {
+            val albums = activityAlbums()
+            albums.clear()
+            albums[pics.first().folder] = pics.toMutableList()
+            prefs.edit().remove("home_sel").apply()
+            val selection = invoke("buildAlbumSelectionPage") as View
+            val toggle = findView(selection) { it is mini.ui.MiniSwitchRow } as mini.ui.MiniSwitchRow
+            assertTrue(toggle.isChecked)
+            toggle.performClick()
+            assertFalse(toggle.isChecked)
+            val rebuilt = invoke("buildAlbumSelectionPage") as View
+            assertFalse((findView(rebuilt) { it is mini.ui.MiniSwitchRow } as mini.ui.MiniSwitchRow).isChecked)
+            invoke("showAlbums")
+        }
+        await {
+            val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
+            val manager = grid.layoutManager as androidx.recyclerview.widget.GridLayoutManager
+            grid.width > 0 && grid.adapter?.itemCount == 1 &&
+                manager.spanSizeLookup.getSpanSize(0) == manager.spanCount &&
+                findView(grid) { it is android.widget.TextView && it.text == activity.getString(R.string.no_albums) } != null
+        }
+    }
+
+    @Test fun galleryKeepsTwoRenderedColumnsAfterReturningFromSettings() {
+        val config = activity.resources.configuration
+        assumeTrue(!config.isScreenRound && config.fontScale <= 1.3f && config.screenWidthDp >= 184)
+        fun assertTwoColumns() {
+            await {
+                val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
+                grid.findViewHolderForAdapterPosition(0)?.itemView?.isLaidOut == true &&
+                    grid.findViewHolderForAdapterPosition(1)?.itemView?.isLaidOut == true
+            }
+            main {
+                val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
+                val first = grid.findViewHolderForAdapterPosition(0)!!.itemView
+                val second = grid.findViewHolderForAdapterPosition(1)!!.itemView
+                assertEquals("Cards must start on the same row", first.top, second.top)
+                assertTrue("Cards must occupy distinct columns",
+                    first.right <= second.left || second.right <= first.left)
+            }
+        }
+        main {
+            prefs.edit().remove("home_sel").apply()
+            activityAlbums().apply {
+                clear()
+                repeat(2) { index ->
+                    val folder = File(dir, "album-$index").absolutePath
+                    put(folder, mutableListOf(pics[index].copy(folder = folder)))
+                }
+            }
+            invoke("showAlbums")
+        }
+        repeat(3) {
+            main { invoke("animateSlideToSettings") }
+            await { field("page") == Page.SETTINGS && field("animating") == false }
+            main { activity.onBackPressed() }
+            assertTwoColumns()
+        }
+    }
+
+    @Test fun photoActionsHideAndPublishOnSharedStorage() {
+        assumeTrue(android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager())
+        val storage = android.os.Environment.getExternalStorageDirectory()
+        val folder = File(storage, "MiniPic-photo-test-${UUID.randomUUID()}")
+        val original = File(folder, "main.png")
+        val hidden = File(folder, ".main.png")
+        val other = File(folder, "next.png")
+        val covers = target.getSharedPreferences("covers", 0)
+        fun openAction(res: Int) {
+            main { invoke("animateSlideToActions") }
+            fun button() = findView(field("stableRoot") as View) {
+                it is android.widget.TextView && it.text == activity.getString(res)
+            }
+            assertTrue("Photo action not available: ${activity.getString(res)}", waitUntil(5000) {
+                field("page") == Page.ACTIONS && field("animating") == false && button() != null
+            })
+            main { assertTrue(button()!!.performClick()) }
+        }
+        try {
+            assertTrue(folder.mkdir())
+            File(pics[0].path).copyTo(original)
+            File(pics[1].path).copyTo(other)
+            val expected = original.readBytes()
+            val initial = GalleryScanner(folder, false).scan().getValue(folder.path)
+            prefs.edit().putBoolean("hidden", false).commit()
+            covers.edit().putString(folder.path, original.path).commit()
+            main {
+                activityAlbums().apply { clear(); put(folder.path, initial.toMutableList()) }
+                show(initial, initial.indexOfFirst { it.path == original.path })
+            }
+            awaitImage(initial.indexOfFirst { it.path == original.path }, initial)
+            openAction(R.string.photo_hide)
+            assertTrue("Hidden file not created", waitUntil(7000) { hidden.exists() && !original.exists() })
+            awaitImage(0, initial.filter { it.path == other.path })
+            assertArrayEquals(expected, hidden.readBytes())
+            assertEquals(hidden.path, covers.getString(folder.path, null))
+            main { assertEquals(listOf(other.path), activityAlbums().getValue(folder.path).map { it.path }) }
+            prefs.edit().putBoolean("hidden", true).commit()
+            val withHidden = GalleryScanner(folder, true).scan().getValue(folder.path)
+            val hiddenIndex = withHidden.indexOfFirst { it.path == hidden.path }
+            main { show(withHidden, hiddenIndex) }
+            awaitImage(hiddenIndex, withHidden)
+            openAction(R.string.photo_publish)
+            assertTrue("Published file not created", waitUntil(7000) { original.exists() && !hidden.exists() })
+            val published = withHidden.map { if (it.path == hidden.path) it.copy(path = original.path) else it }
+            awaitImage(hiddenIndex, published)
+            assertArrayEquals(expected, original.readBytes())
+            assertEquals(original.path, covers.getString(folder.path, null))
+        } finally {
+            folder.deleteRecursively()
+            covers.edit().remove(folder.path).commit()
+        }
+    }
+
+    @Test fun albumActionsEditFolderAndPreserveGalleryPreferences() {
+        assumeTrue(android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager())
+        val storage = android.os.Environment.getExternalStorageDirectory()
+        val name = "MiniPic-edit-test-${UUID.randomUUID()}"
+        val original = File(storage, name)
+        val renamed = File(storage, "$name-renamed")
+        val hidden = File(storage, ".${renamed.name}")
+        val moved = File(File(storage, "Pictures"), renamed.name)
+        val covers = target.getSharedPreferences("covers", 0)
+        fun button(res: Int): View? = findView(field("stableRoot") as View) {
+            it is android.widget.TextView && it.text == activity.getString(res)
+        }
+        fun open(folder: File) {
+            assertTrue("Album card missing: ${folder.name}; directory exists=${folder.isDirectory}",
+                waitUntil(5000) { field("page") == Page.ALBUMS &&
+                    findView(field("stableRoot") as View) { it.tag == folder.path } != null })
+            main { assertTrue(findView(field("stableRoot") as View) { it.tag == folder.path }!!.performLongClick()) }
+            assertEquals(Page.ALBUM_ACTIONS, main { field("page") })
+        }
+        fun press(res: Int) = main { assertTrue(button(res)!!.performClick()) }
+        fun dialogButton(res: Int) {
+            val label = activity.getString(res)
+            val deadline = SystemClock.uptimeMillis() + 5000L
+            while (SystemClock.uptimeMillis() < deadline) {
+                val match = ins.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
+                    ?.firstOrNull { it.text?.toString() == label && it.isClickable }
+                if (match?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true) return
+                SystemClock.sleep(50L)
+            }
+            fail("Dialog button not found: $label")
+        }
+        try {
+            assertTrue(original.mkdir())
+            File(original, "nested").mkdir()
+            File(original, "nested/payload.bin").writeText("keep me")
+            val oldPhoto = File(original, "older.png")
+            val latest = File(original, "latest.png")
+            File(pics[0].path).copyTo(oldPhoto)
+            File(pics[1].path).copyTo(latest)
+            assertTrue(oldPhoto.setLastModified(System.currentTimeMillis() - 10_000L))
+            prefs.edit().putBoolean("hidden", true).putString("home_sel", org.json.JSONArray(listOf(original.path)).toString()).commit()
+            covers.edit().putString(original.path, oldPhoto.path).commit()
+            val fixtureAlbums = GalleryScanner(original, true).scan()
+            main {
+                activityAlbums().apply { clear(); putAll(fixtureAlbums) }
+                invoke("showAlbums")
+            }
+            open(original)
+            main {
+                assertNotNull(button(R.string.album_hide))
+                assertNotNull(button(R.string.album_reset_cover))
+                assertNotNull(button(R.string.album_move_pictures))
+            }
+            press(R.string.album_rename)
+            val typeDeadline = SystemClock.uptimeMillis() + 5000L
+            var textSet = false
+            while (!textSet && SystemClock.uptimeMillis() < typeDeadline) {
+                val field = ins.uiAutomation.rootInActiveWindow?.let { node ->
+                    fun input(n: android.view.accessibility.AccessibilityNodeInfo): android.view.accessibility.AccessibilityNodeInfo? {
+                        if (n.isEditable && n.className == "android.widget.EditText") return n
+                        for (index in 0 until n.childCount) n.getChild(index)?.let { input(it)?.let { child -> return child } }
+                        return null
+                    }
+                    input(node)
+                }
+                val args = android.os.Bundle().apply {
+                    putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, renamed.name)
+                }
+                textSet = field?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
+                if (!textSet) SystemClock.sleep(50L)
+            }
+            assertTrue("Rename input not found", textSet)
+            dialogButton(R.string.album_rename)
+            try {
+                open(renamed)
+            } catch (failure: AssertionError) {
+                val details = main { "page=${field("page")} scanning=${field("scanning")} selected=${prefs.getString("home_sel", null)}" }
+                throw AssertionError("Rename state: sourceExists=${original.exists()}, targetExists=${renamed.exists()}, $details", failure)
+            }
+            assertFalse(original.exists())
+            assertEquals(File(renamed, oldPhoto.name).path, covers.getString(renamed.path, null))
+            press(R.string.album_hide)
+            open(hidden)
+            main { assertNotNull(button(R.string.album_publish)); assertNull(button(R.string.album_hide)) }
+            press(R.string.album_publish)
+            open(renamed)
+            press(R.string.album_move_pictures)
+            open(moved)
+            main { assertNull(button(R.string.album_move_pictures)) }
+            assertEquals(File(moved, oldPhoto.name).path, covers.getString(moved.path, null))
+            assertEquals("keep me", File(moved, "nested/payload.bin").readText())
+            press(R.string.album_reset_cover)
+            open(moved)
+            main {
+                assertNull(button(R.string.album_reset_cover))
+                val photos = activityAlbums().getValue(moved.path)
+                val coverPath = MainActivity::class.java
+                    .getDeclaredMethod("coverPath", String::class.java, List::class.java).apply { isAccessible = true }
+                assertEquals(File(moved, latest.name).path, coverPath.invoke(activity, moved.path, photos))
+            }
+            press(R.string.action_delete)
+            dialogButton(R.string.cancel)
+            assertTrue(moved.isDirectory)
+            press(R.string.action_delete)
+            dialogButton(R.string.action_delete)
+            await { field("page") == Page.ALBUMS && !activityAlbums().containsKey(moved.path) }
+            assertFalse(moved.exists())
+            assertEquals("[]", prefs.getString("home_sel", null))
+        } finally {
+            listOf(original, renamed, hidden, moved).forEach { it.deleteRecursively() }
+            covers.edit().apply { listOf(original, renamed, hidden, moved).forEach { remove(it.path) } }.commit()
+        }
+    }
+
+    @Test fun movePickerExcludesSourceAndShowsEmptyState() = main {
+        val source = pics.first().folder
+        val destination = File(dir, "destination").absolutePath
+        val albums = activityAlbums()
+        albums.clear()
+        albums[source] = pics.toMutableList()
+        albums[destination] = mutableListOf()
+        val action = MainActivity::class.java.getDeclaredField("pendingFileOp").apply { isAccessible = true }
+        action.set(activity, action.type.enumConstants.first { (it as Enum<*>).name == "MOVE" })
+        val picker = invoke("buildAlbumPickerPage") as View
+        assertTrue(findView(picker) { it.contentDescription == "destination" }?.isClickable == true)
+        assertTrue(findView(picker) { it.contentDescription == File(source).name } == null)
+        albums.remove(destination)
+        val empty = invoke("buildAlbumPickerPage") as View
+        assertNotNull(findView(empty) {
+            it is android.widget.TextView && it.text == activity.getString(R.string.no_destination_albums)
+        })
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun activityAlbums() = field("albums") as MutableMap<String, MutableList<Pic>>
 
     @Test fun albumsTitleFinishesOwnActivity() {
         main { invoke("showAlbums") }

@@ -2,6 +2,13 @@
 
 MiniPic follows a lightweight release history. Detailed device and verification notes remain in [`docs/maintenance/DEVELOPMENT_STATUS.md`](docs/maintenance/DEVELOPMENT_STATUS.md).
 
+## [0.1.0] - 2026-11-29
+
+- 使用 MiniUI 0.1.0 重制相册、设置及照片操作界面，优化设置页转场，并修复返回相册后双列布局变单列的问题。
+- 新增长按相册编辑、图片隐藏与公开，以及设置页的「检查更新」入口。
+- 普通看图模式支持放大后从图片上下边缘切图。边缘额外拖动阈值为 20 dp，未达到阈值时松手平滑回弹。
+- 47 项 JVM 测试和 OWW211 上 33 项隔离包仪器回归通过。
+
 ## [0.0.9] - 2026-11-22
 
 ### Added

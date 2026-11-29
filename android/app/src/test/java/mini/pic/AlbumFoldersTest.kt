@@ -1,0 +1,72 @@
+package mini.pic
+
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class AlbumFoldersTest {
+    @get:Rule val storage = TemporaryFolder()
+
+    @Test fun renameHidePublishAndMoveKeepTheWholeFolder() {
+        val root = storage.root
+        val folders = AlbumFolders(root)
+        var album = storage.newFolder("Original")
+        File(album, GALLERY_SIGNATURE).writeText("signature")
+        File(album, "nested").mkdir()
+        File(album, "nested/payload.bin").writeText("payload")
+        for (target in listOf(File(root, "Renamed"), File(root, ".Renamed"), File(root, "Renamed"),
+            File(folders.pictures, "Renamed"))) {
+            assertEquals(AlbumEditResult.DONE, folders.change(album, target))
+            assertFalse(album.exists())
+            assertTrue(File(target, GALLERY_SIGNATURE).isFile)
+            assertEquals("payload", File(target, "nested/payload.bin").readText())
+            assertEquals(!target.name.startsWith('.'), target.path in GalleryScanner(root, false).scan())
+            album = target
+        }
+        assertFalse(folders.canMoveToPictures(album))
+        assertFalse(folders.canMoveToPictures(folders.pictures))
+        assertFalse(folders.canMoveToPictures(File(folders.pictures, "a/b")))
+        assertTrue(folders.canMoveToPictures(File(root, "Pictures-extra/a")))
+        assertEquals(AlbumEditResult.DONE, folders.change(album, null))
+        assertFalse(album.exists())
+        assertTrue(folders.pictures.isDirectory)
+    }
+
+    @Test fun conflictsAndProtectedPathsDoNotChangeTheFilesystem() {
+        val root = storage.root
+        val folders = AlbumFolders(root)
+        val album = storage.newFolder("Original")
+        val destination = storage.newFolder("Existing")
+        val photo = File(album, "photo.jpg").apply { writeText("source") }
+        val other = File(destination, "photo.jpg").apply { writeText("destination") }
+        assertEquals(AlbumEditResult.CONFLICT, folders.change(album, destination))
+        assertEquals(AlbumEditResult.FAILED, folders.change(root, null))
+        assertEquals(AlbumEditResult.FAILED, folders.change(album, File(album, "child")))
+        assertEquals(AlbumEditResult.FAILED, folders.change(album, File(root.parentFile, "outside")))
+        assertEquals("source", photo.readText())
+        assertEquals("destination", other.readText())
+    }
+
+    @Test fun validatesNamesAndRemapsOnlyActualDescendants() {
+        for (name in listOf("", " ", ".", "..", "a/b", "a\\b", "a:b", "a\u0000b")) {
+            assertFalse(name, validAlbumFolderName(name))
+        }
+        assertTrue(validAlbumFolderName(".album"))
+        val source = File(storage.root, "A").path
+        val destination = File(storage.root, "B").path
+        val image = File(source, "child/photo.png").path
+        val sibling = File(storage.root, "AB/photo.png").path
+        assertEquals(File(destination, "child/photo.png").path, relocatedAlbumPath(image, source, destination))
+        assertEquals(sibling, relocatedAlbumPath(sibling, source, destination))
+        assertNull(relocatedAlbumPath(image, source, null))
+    }
+
+    @Test fun mediaGroupingOmitsHiddenDirectoriesWhenHiddenAlbumsAreDisabled() {
+        val hidden = Pic("/storage/emulated/0/.hidden/child/image.jpg", "/storage/emulated/0/.hidden/child", 1)
+        val public = Pic("/storage/emulated/0/Public/image.jpg", "/storage/emulated/0/Public", 2)
+        assertEquals(setOf(public.folder), groupGalleryImages(listOf(hidden, public), false).keys)
+        assertEquals(setOf(public.folder, hidden.folder), groupGalleryImages(listOf(hidden, public), true).keys)
+    }
+}

@@ -23,6 +23,7 @@ local.properties
 *.apk
 *.aab
 *.zip
+!/android/gradle/miniui-0.1.0-maven.zip
 /dist/
 **/dist/
 /release/

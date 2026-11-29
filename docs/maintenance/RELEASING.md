@@ -1,6 +1,6 @@
 # MiniPic 发布与签名流程
 
-当前版本为 0.0.9（versionCode 9）。2026-11-22 完成构建、签名验证、OWW211 覆盖安装和语言切换回归。实体表冠手感仍需人工确认。
+当前发布目标为 0.1.0（versionCode 10，Git 标签 `v0.1.0`）。下方 0.0.x 的产物及覆盖安装记录仅作历史参考。
 
 ## 仓库外签名配置
 
@@ -15,7 +15,7 @@ keyAlias=minipic-release
 keyPassword=YOUR_KEY_PASSWORD
 ```
 
-不要提交真实 `.jks`、密码或属性文件，不要压入公开 ZIP 或发送到工单。
+不要提交真实密钥库（如 `.jks`、`.p12`）、密码或属性文件，不要压入公开 ZIP 或发送到工单。
 
 ## 构建签名包
 
@@ -37,7 +37,7 @@ cd android
 ./gradlew clean testDebugUnitTest lintDebug assembleRelease
 ```
 
-确认环境变量确实指向有效外部配置。没有可用配置时生成的 Release 不可当作已签名交付物。当前 JVM 测试共 39 项，测试和 Lint 的实际结果必须记录，不能以历史构建代替。
+确认环境变量确实指向有效外部配置。没有可用配置时生成的 Release 不可当作已签名交付物。当前 JVM 测试共 47 项，测试和 Lint 的实际结果必须记录，不能以历史构建代替。
 
 输出目录为 `android/app/build/outputs/apk/release/`：
 
@@ -62,7 +62,7 @@ cd android
   .\app\build\outputs\apk\release\app-arm64-v8a-release.apk
 ```
 
-将证书 SHA-256 与此前已确认的正式 APK 或长期发布证书记录核对。确认 applicationId 为 `mini.pic`、versionCode 为 9、versionName 为 0.0.9，并用同证书执行覆盖安装验收后再分发。构建成功不代表签名或设备验收已通过。
+将证书 SHA-256 与本次指定的发布签名证书核对。确认 `applicationId` 为 `mini.pic`、`versionCode` 为 10、`versionName` 为 `0.1.0`。同证书安装可保留应用数据；对于签名不同的旧版本，Android 不允许覆盖更新。重装会清除应用私有设置和缓存，执行前须明确授权。构建成功不代表签名或设备验收已通过。
 
 ## 密钥维护
 

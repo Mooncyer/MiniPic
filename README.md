@@ -16,17 +16,17 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 | --- | --- |
 | 应用名称 | MiniPic / 图库 |
 | Application ID | `mini.pic` |
-| 当前版本 | `0.0.9` / `versionCode 9` |
+| 版本 | `0.1.0` / `versionCode 10` |
 | 界面语言 | 跟随 Android 系统语言，支持简体中文和英文，默认资源为英文 |
 | 主要设备 | OPPO Watch OWW211，Android 11，378 × 496 |
 | 最低系统 | Android API 23 |
 | 编译 / 目标 SDK | 35 / 35 |
-| 技术栈 | Kotlin、Android View、Material Components、RecyclerView |
+| 技术栈 | Kotlin、Android View、MiniUI 0.1.0、RecyclerView |
 | 构建工具 | Gradle Wrapper、Android Gradle Plugin 8.1.0 |
 | 支持 ABI | `armeabi-v7a`、`arm64-v8a`、Universal |
 | 许可证 | [GNU AGPL-3.0](LICENSE) |
 
-0.0.9 在 OWW211 上验证了从英文切换到简体中文、再切回英文时，相册和设置会随系统语言更新。实体表冠的机械手感仍需手动验收。
+0.1.0 将图库、设置和照片操作界面迁移到 MiniUI，加入相册编辑，并优化设置页转场和普通看图模式的边缘切图。安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
 
 ## 功能
 
@@ -34,7 +34,7 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 
 - 扫描设备本地图片并按目录聚合为相册。
 - 支持 JPG、JPEG、PNG、WebP 和 GIF。
-- 支持缓存、隐藏目录、隐藏图片和主页相册筛选。
+- 支持缓存、隐藏目录、隐藏图片和主页相册筛选。长按相册可重命名、隐藏或公开、重置封面、移出相册或删除。
 - 使用 RecyclerView 和异步封面解码，减少图库页面的首屏负担。
 - 支持通过 Android `image/*` 外部打开方式查看图片。
 
@@ -43,7 +43,7 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 - 支持缩放、平移和连续切换图片；表冠以屏幕中心、双击后滑动以第二次触点、双指缩放以两指中点作为缩放锚点。
 - 处理 EXIF 方向，避免旋转照片显示方向错误。
 - 高倍率查看时按当前视口解码图片区域，降低大图一次性加载的内存压力。
-- 支持复制、移动、删除、临时旋转和设置封面等文件操作。
+- 支持复制、移动、删除、临时旋转、设置封面以及隐藏或公开图片。放大图片后，在顶部向下或底部向上继续拖动超过 20 dp 再松手，可切换上一张或下一张；距离不足则回弹。
 - GIF/动画 WebP 预览按 Drawable intrinsic 尺寸映射到画布，保留动画帧，不叠加冻结静态 tile；Drawable 回调与播放状态随 View 附着、可见性和销毁生命周期管理。
 - 图片查看器取消过期解码并只提交成功显示的最新目标。上下滑动动画为 150ms；表冠使用灵敏度换算后的 100 阈值累计切图，达到阈值后立即调用相同切图流程，不设表冠专用间隔。触摸滑动和表冠切图共用上下动画。
 

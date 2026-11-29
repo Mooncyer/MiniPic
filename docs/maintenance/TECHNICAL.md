@@ -1,7 +1,6 @@
 # MiniPic 技术说明
 
-> 2026-11-22 验证通过 39 项 JVM 测试和 18 项 OWW211 instrumentation 测试。
-> 当前版本为 0.0.9（versionCode 9）。
+> 当前版本为 0.1.0（versionCode 10）。0.0.x 的测试和签名记录是历史基线。
 > 项目根目录：当前工作区；Android 工程位于 `android/`
 
 ## 技术基线
@@ -13,8 +12,14 @@
 | AGP / Gradle | 8.1.0 / 8.13 |
 | compileSdk / targetSdk / minSdk | 35 / 35 / 23 |
 | 主要设备 | OPPO Watch OWW211，Android 11，378×496 |
-| UI | Android 原生 View、Material Components 1.12.0、RecyclerView 1.3.2 |
+| UI | Android 原生 View、MiniUI 0.1.0、RecyclerView 1.3.2 |
 | ABI | armeabi-v7a、arm64-v8a、Universal APK |
+
+## MiniUI 依赖
+
+- [MiniUI 0.1.0 Maven 发布包](../../android/gradle/miniui-0.1.0-maven.zip) 由设计者提供，原始 SHA-256 为 `d0ca931b7f6599229e758f2ae4e7aa10f1181ae2c87b0c776ac70d7c96215b1f`。
+- Gradle 将 Maven 条目提取到项目缓存，并仅从该仓库解析 `mini.ui`；不要求开发机另行配置 MiniUI 路径。
+- 在 `android/` 中执行 `./gradlew -PminiPicIsolatedDebug=true assembleDebug connectedDebugAndroidTest`（Windows 用 `gradlew.bat`），可安装独立的 `mini.pic.uitest` 和 `mini.pic.uitest.test` 并运行回归。默认构建及 Release 保留 `mini.pic`。
 
 ## 源码结构
 

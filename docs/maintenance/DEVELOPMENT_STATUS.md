@@ -1,7 +1,6 @@
 # MiniPic 开发状态
 
-最后验证为 2026-11-22，0.0.9 构建、签名和 OWW211 回归完成。
-当前开发版本为 0.0.9（versionCode 9）。
+当前版本为 0.1.0（versionCode 10），包含 MiniUI 迁移、相册编辑、设置转场优化及边缘切图调整。
 工程目录：仓库中的 `android/`。
 
 ## 项目定位
@@ -10,15 +9,28 @@ MiniPic 是面向 Android 手表、优先适配 OPPO Watch OWW211 的原生图�
 
 ## 当前技术基线
 
-- Kotlin 原生 Android View，单 Activity；本轮没有替换 UI 框架。
+- Kotlin 原生 Android View，单 Activity；使用 MiniUI 构建普通页面与对话框。
 - Kotlin 1.9.20、Java 17、AGP 8.1.0、Gradle 8.13。
 - compileSdk 35、targetSdk 35、minSdk 23。
-- Material Components 1.12.0、RecyclerView 1.3.2。
+- MiniUI 0.1.0、RecyclerView 1.3.2。
 - 支持 armeabi-v7a、arm64-v8a 和 Universal APK。
 - 活跃工程位于 `android/`；维护文档在 `docs/maintenance/`，需求/硬件文档在 `docs/requirements/`、`docs/hardware/`，设计素材在 `design/`，历史资产在 `archive/`。
 - 源码入口 `android/app/src/main/java/mini/pic/MainActivity.kt`；扫描/排序在 `GalleryModel.kt`，漫画画布在 `MangaView.kt`。
 
 ## 本轮已完成
+
+### 0.1.0
+
+- 新增长按相册编辑和图片隐藏／公开，设置页可打开 GitHub Releases 检查更新。
+- 放大图片后，可从顶部下拖或底部上拖切图，边界外的额外拖动阈值为 20 dp。未达阈值则以非线性动画回弹。
+- 当前功能回归：47 项 JVM 测试和 OWW211 上 33 项隔离包仪器测试通过。
+
+#### UI 迁移阶段记录
+
+- 应用 MiniUI 深浅色与组件，保留默认双列相册、原有设置及照片操作路径，并在圆屏、窄屏或大字号下使用单列相册。
+- 保留全屏单图和漫画画布、触摸与表冠逻辑、相册偏好及数据格式。
+- 使用独立的 `mini.pic.uitest` 调试包验证，不覆盖手表上的正式 `mini.pic`。本阶段不更换正式签名或图库标记，不新增相册编辑。
+- 2026-11-28 验证：39 项 JVM 单测通过，Android Lint 0 错误、14 警告。Debug 与测试 APK 构建成功；通过 ADB 在 OWW211 对隔离包运行全部 20 项 instrumentation 测试，全部通过。实体表冠机械手感仍需人工验收。
 
 ### 系统语言（0.0.9）
 

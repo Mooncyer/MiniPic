@@ -89,8 +89,7 @@ internal fun fittedPreviewSize(width: Int, height: Int, maxWidth: Int, maxHeight
 internal fun groupGalleryImages(images: List<Pic>, includeHidden: Boolean): LinkedHashMap<String, MutableList<Pic>> {
     val grouped = linkedMapOf<String, MutableList<Pic>>()
     for (image in images) {
-        val file = File(image.path)
-        if (!includeHidden && file.name.startsWith(".")) continue
+        if (!includeHidden && (hasHiddenPathComponent(image.path) || hasHiddenPathComponent(image.folder))) continue
         grouped.getOrPut(image.folder) { mutableListOf() }.add(image)
     }
     for (photos in grouped.values) {
