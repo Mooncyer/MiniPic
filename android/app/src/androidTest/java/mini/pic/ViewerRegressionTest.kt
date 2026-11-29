@@ -95,63 +95,153 @@ class ViewerRegressionTest {
         }
     }
 
-    @Test fun rapidStepsUseLatestPendingTarget() {
-        main { show(pics, 0); step(1); step(-1) }
-        awaitImage(0, pics) // Return to the initial target before its first decode has completed.
-        main { show(pics, 0); step(1); step(1); step(-1); step(1) }
-        awaitImage(2, pics)
-        main { step(1000) }; awaitImage(5, pics)
-        main { step(-1000) }; awaitImage(0, pics)
+    @Test fun coldCrownRequestsDisplayEachPageInOrder() {
+        val gif = File(dir, "fit-small.gif")
+        val list = listOf(pics[0], Pic(gif.absolutePath, dir.absolutePath, 0L, gif.length()), pics[2])
+        main { show(list, 0) }
+        awaitImage(0, list)
+        val blocker = java.util.concurrent.CountDownLatch(1)
+        val started = java.util.concurrent.CountDownLatch(1)
+        val executor = main { field("imageIo") as java.util.concurrent.ExecutorService }
+        executor.submit { started.countDown(); blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        try {
+            assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            main {
+                dispatchScroll(MotionEvent.AXIS_VSCROLL, -400f)
+                assertEquals(1, field("pendingViewerIndex"))
+                assertEquals(1, field("queuedViewerSteps"))
+                assertEquals(0, field("viewerIndex"))
+                assertEquals(Uri.fromFile(File(list[0].path)), invoke("currentUri"))
+            }
+        } finally { blocker.countDown() }
+        await { field("viewerIndex") == 1 && drawable(photo()) is Animatable }
+        awaitImage(2, list)
     }
 
     @Test fun imageTransitionsSlideWithDirectionAndCanBeInterrupted() {
-        main { step(1) }
-        await { field("viewerTransitionDirection") != 0 }
-        assertEquals(1, main { field("viewerTransitionDirection") })
-        assertTrue(main { photo().translationY > 0f })
-        main { step(1) }
+        await { previewReady(pics[1]) }
+        main {
+            step(1)
+            assertEquals(1, field("viewerTransitionDirection"))
+            assertTrue(photo().translationY > 0f)
+            step(1)
+            assertEquals(1, field("viewerIndex"))
+        }
         awaitImage(2, pics)
-        await { field("viewerTransitionDirection") == 0 }
-        main { step(-1) }
-        await { field("viewerTransitionDirection") != 0 }
-        assertEquals(-1, main { field("viewerTransitionDirection") })
-        assertTrue(main { photo().translationY < 0f })
+        await { field("viewerTransitionDirection") == 0 && previewReady(pics[1]) }
+        main {
+            step(-1)
+            assertEquals(-1, field("viewerTransitionDirection"))
+            assertTrue(photo().translationY < 0f)
+        }
         awaitImage(1, pics)
         await { field("viewerTransitionDirection") == 0 }
     }
 
-    @Test fun crownUsesHundredThresholdAndSwitchesImmediately() {
-        main { dispatchScroll(MotionEvent.AXIS_VSCROLL, -249f) }
-        assertEquals(0, main { field("viewerIndex") })
-        assertNull(main { field("pendingViewerIndex") })
-        main { dispatchScroll(MotionEvent.AXIS_VSCROLL, -2f) }
-        awaitImage(1, pics)
-        await { field("viewerTransitionDirection") == 0 }
+    @Test fun crownUsesEightyThresholdAndSwitchesImmediately() {
+        await { previewReady(pics[1]) }
         main {
-            dispatchScroll(MotionEvent.AXIS_VSCROLL, -250f)
-            assertTrue(field("pendingViewerIndex") == 2 || field("viewerIndex") == 2)
+            dispatchScroll(MotionEvent.AXIS_VSCROLL, -199f)
+            assertEquals(0, field("viewerIndex"))
+            assertNull(field("pendingViewerIndex"))
+            dispatchScroll(MotionEvent.AXIS_VSCROLL, -1f)
+            assertEquals(1, field("viewerIndex"))
+            assertEquals(1, field("viewerTransitionDirection"))
         }
+        await { field("viewerTransitionDirection") == 0 && previewReady(pics[2]) }
+        main { dispatchScroll(MotionEvent.AXIS_VSCROLL, -200f) }
         awaitImage(2, pics)
     }
 
     @Test fun crownAndTouchUseSameImmediateSwitchPath() {
-        main { dispatchScroll(MotionEvent.AXIS_VSCROLL, -250f) }
+        main { dispatchScroll(MotionEvent.AXIS_VSCROLL, -200f) }
         awaitImage(1, pics)
         main { swipe() }
         awaitImage(2, pics)
     }
 
-    @Test fun rapidTouchSwipesAndCrownShareLatestTarget() {
+    @Suppress("DEPRECATION")
+    @Test fun nearViewportWebpFitsBudgetAndFollowsFinger() {
+        val file = File(dir, "tall-neighbor.webp")
+        val bitmap = Bitmap.createBitmap(700, 992, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(Color.GREEN)
+            file.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.WEBP, 90, it)) }
+        } finally { bitmap.recycle() }
+        val list = listOf(pics[0], Pic(file.absolutePath, dir.absolutePath, file.lastModified(), file.length()))
+        main { show(list, 0) }
+        awaitImage(0, list)
+        await { previewReady(list[1]) }
+        val now = SystemClock.uptimeMillis()
         main {
-            swipe()
-            assertEquals("First swipe", 1, field("pendingViewerIndex") ?: field("viewerIndex"))
-            swipe()
-            assertEquals("Second swipe", 2, field("pendingViewerIndex") ?: field("viewerIndex"))
-            dispatchScroll(MotionEvent.AXIS_VSCROLL, -250f)
-            dispatchScroll(MotionEvent.AXIS_HSCROLL, 250f)
+            val current = photo()
+            val h = current.height.toFloat()
+            val host = field("viewerHost") as android.view.ViewGroup
+            touch(MotionEvent.ACTION_DOWN, now, h * .65f)
+            touch(MotionEvent.ACTION_MOVE, now, h * .25f)
+            assertEquals(2, host.childCount)
+            val neighbor = host.getChildAt(1) as PhotoView
+            val preview = (drawable(neighbor) as android.graphics.drawable.BitmapDrawable).bitmap
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                assertTrue(preview.config != Bitmap.Config.HARDWARE)
+            }
+            assertTrue(preview.allocationByteCount <= neighborPreviewBytes(host.width, host.height))
+            assertEquals(-h * .4f, current.translationY, .05f)
+            assertEquals(h, neighbor.translationY - current.translationY, .05f)
+            assertEquals(0, field("viewerIndex"))
+            touch(MotionEvent.ACTION_UP, now, h * .25f)
+            if (android.os.Build.VERSION.SDK_INT >= 28) assertSame(neighbor, photo())
         }
-        awaitImage(2, pics)
+        awaitImage(1, list)
     }
+
+    @Test fun warmNeighborFollowsFingerAndIsReusedOnRelease() {
+        await { previewReady(pics[1]) }
+        val now = SystemClock.uptimeMillis()
+        main {
+            val outgoing = photo()
+            val h = outgoing.height.toFloat()
+            val host = field("viewerHost") as android.view.ViewGroup
+            touch(MotionEvent.ACTION_DOWN, now, h * .65f)
+            touch(MotionEvent.ACTION_MOVE, now, h * .25f)
+            assertEquals(2, host.childCount)
+            val neighbor = host.getChildAt(1) as PhotoView
+            assertTrue(neighbor.hasImage())
+            assertEquals(-.4f * h, outgoing.translationY, .05f)
+            assertEquals(h, neighbor.translationY - outgoing.translationY, .05f)
+            assertEquals(0, field("viewerIndex"))
+            assertEquals(Uri.fromFile(File(pics[0].path)), invoke("currentUri"))
+            touch(MotionEvent.ACTION_UP, now, h * .25f)
+            assertSame(neighbor, photo())
+            assertEquals(h, neighbor.translationY - outgoing.translationY, .05f)
+        }
+        awaitImage(1, pics)
+    }
+
+    @Test fun touchCancelsUncommittedCrownIntent() {
+        val gif = File(dir, "fit-small.gif")
+        val list = listOf(pics[0], Pic(gif.absolutePath, dir.absolutePath, 0L, gif.length()), pics[2])
+        main { show(list, 0) }
+        awaitImage(0, list)
+        val blocker = java.util.concurrent.CountDownLatch(1)
+        val executor = main { field("imageIo") as java.util.concurrent.ExecutorService }
+        executor.submit { blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        try {
+            main {
+                dispatchScroll(MotionEvent.AXIS_VSCROLL, -400f)
+                assertEquals(1, field("pendingViewerIndex"))
+                val now = SystemClock.uptimeMillis()
+                touch(MotionEvent.ACTION_DOWN, now, 250f)
+                dispatchScroll(MotionEvent.AXIS_VSCROLL, -200f)
+                touch(MotionEvent.ACTION_CANCEL, now, 250f)
+                assertEquals(0, field("queuedViewerSteps"))
+                assertNull(field("pendingViewerIndex"))
+            }
+        } finally { blocker.countDown() }
+        awaitImage(0, list)
+    }
+
+    private fun previewReady(pic: Pic): Boolean = (field("viewerPreviewCache") as Map<*, *>).containsKey(pic.path)
 
     @Test fun cancelledSwipeDoesNotNavigate() {
         main {
@@ -210,8 +300,8 @@ class ViewerRegressionTest {
         }
         await { photo().translationY < -1f }
         main {
-            touch(MotionEvent.ACTION_MOVE, now, h * .2f)
-            touch(MotionEvent.ACTION_UP, now, h * .2f)
+            touch(MotionEvent.ACTION_MOVE, now, h * .43f)
+            touch(MotionEvent.ACTION_UP, now, h * .43f)
             assertEquals(2, field("viewerIndex"))
             assertNull(field("pendingViewerIndex"))
         }
@@ -260,14 +350,14 @@ class ViewerRegressionTest {
 
     @Test fun failedLoadKeepsVisibleImageAndUri() {
         val list = pics + Pic(File(dir, "missing.png").absolutePath, dir.absolutePath, 0L)
-        main { show(list, 0) }
-        awaitImage(0, list)
-        main { step(6) }
+        main { show(list, 5) }
+        awaitImage(5, list)
+        main { step(1) }
         await { field("pendingViewerIndex") == null }
-        assertEquals(0, main { field("viewerIndex") })
+        assertEquals(5, main { field("viewerIndex") })
         assertTrue(main { photo().hasImage() })
-        assertEquals("frame-0.png", main { photo().contentDescription })
-        assertEquals(Uri.fromFile(File(pics[0].path)), main { invoke("currentUri") })
+        assertEquals("frame-5.png", main { photo().contentDescription })
+        assertEquals(Uri.fromFile(File(pics[5].path)), main { invoke("currentUri") })
     }
 
     @Test fun leavingDuringLoadRejectsLateCommit() {
@@ -282,7 +372,7 @@ class ViewerRegressionTest {
     @Test fun mouseScrollAxesNavigateByDefaultScaledDelta() {
         listOf(MotionEvent.AXIS_VSCROLL, MotionEvent.AXIS_SCROLL, MotionEvent.AXIS_HSCROLL)
             .forEachIndexed { index, axis ->
-                assertTrue(main { dispatchScroll(axis, -250f) })
+                assertTrue(main { dispatchScroll(axis, -200f) })
                 awaitImage(index + 1, pics)
             }
     }
@@ -301,7 +391,12 @@ class ViewerRegressionTest {
         }
         val center = main { photo().width / 2f to photo().height / 2f }
         val before = imagePointAt(center.first, center.second)
-        main { photo().zoomBy(8f) }
+        val startScale = main { photoFieldFloat("userScale") }
+        main {
+            prefs.edit().putBoolean("crownZoom", true).commit()
+            dispatchScroll(MotionEvent.AXIS_VSCROLL, -20f)
+        }
+        assertEquals(startScale * kotlin.math.exp(8f * .055f * .75f), main { photoFieldFloat("userScale") }, .001f)
         val after = imagePointAt(center.first, center.second)
         assertEquals(before.first, after.first, .01f)
         assertEquals(before.second, after.second, .01f)
@@ -388,7 +483,11 @@ class ViewerRegressionTest {
         val centerX = viewportWidth / 2f
         val centerY = viewportHeight / 2f
         val beforeCrown = mangaContentPoint(mangaState(), viewportWidth, centerX, centerY)
-        main { view.zoomBy(.8f) }
+        main {
+            prefs.edit().putBoolean("crownZoom", true).commit()
+            dispatchScroll(MotionEvent.AXIS_SCROLL, -2f)
+        }
+        assertEquals(1.5f * kotlin.math.exp(.8f * .055f * .75f), main { mangaFieldFloat("zoom") }, .001f)
         val afterCrown = mangaScreenPoint(mangaState(), viewportWidth, beforeCrown.first, beforeCrown.second)
         assertEquals(centerX, afterCrown.first, .05f)
         assertEquals(centerY, afterCrown.second, .05f)

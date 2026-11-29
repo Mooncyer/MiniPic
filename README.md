@@ -16,7 +16,7 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 | --- | --- |
 | 应用名称 | MiniPic / 图库 |
 | Application ID | `mini.pic` |
-| 版本 | `0.1.0` / `versionCode 10` |
+| 版本 | `0.1.1` / `versionCode 11` |
 | 界面语言 | 跟随 Android 系统语言，支持简体中文和英文，默认资源为英文 |
 | 主要设备 | OPPO Watch OWW211，Android 11，378 × 496 |
 | 最低系统 | Android API 23 |
@@ -26,7 +26,7 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 | 支持 ABI | `armeabi-v7a`、`arm64-v8a`、Universal |
 | 许可证 | [GNU AGPL-3.0](LICENSE) |
 
-0.1.0 将图库、设置和照片操作界面迁移到 MiniUI，加入相册编辑，并优化设置页转场和普通看图模式的边缘切图。安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
+0.1.1 优化普通看图模式的手指拖动和表冠切图，并降低表冠缩放速度。历史安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
 
 ## 功能
 
@@ -43,9 +43,9 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 - 支持缩放、平移和连续切换图片；表冠以屏幕中心、双击后滑动以第二次触点、双指缩放以两指中点作为缩放锚点。
 - 处理 EXIF 方向，避免旋转照片显示方向错误。
 - 高倍率查看时按当前视口解码图片区域，降低大图一次性加载的内存压力。
-- 支持复制、移动、删除、临时旋转、设置封面以及隐藏或公开图片。放大图片后，在顶部向下或底部向上继续拖动超过 20 dp 再松手，可切换上一张或下一张；距离不足则回弹。
-- GIF/动画 WebP 预览按 Drawable intrinsic 尺寸映射到画布，保留动画帧，不叠加冻结静态 tile；Drawable 回调与播放状态随 View 附着、可见性和销毁生命周期管理。
-- 图片查看器取消过期解码并只提交成功显示的最新目标。上下滑动动画为 150ms；表冠使用灵敏度换算后的 100 阈值累计切图，达到阈值后立即调用相同切图流程，不设表冠专用间隔。触摸滑动和表冠切图共用上下动画。
+- 支持复制、移动、删除、临时旋转、设置封面以及隐藏或公开图片。适屏时相邻图随手指滑入；放大时优先平移，到达上下边缘后才开始切图拖动。松手时净拖距离超过 20 dp 翻一张，否则回弹；首尾不循环。
+- 查看器按实际视口预取前后各一张，动画图只预取首帧，成为当前图片后播放。若尚未准备好则保留原图；失败不会跳过坏图。
+- 表冠换算后累计到 80 即请求翻页。快速滚动也逐张显示，不跨过仍在加载的图片。普通看图与漫画的表冠缩放响应为原先的 75%，触摸缩放和其他滚动不变。
 
 ### 漫画模式
 

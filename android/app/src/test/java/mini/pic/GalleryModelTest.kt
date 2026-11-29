@@ -89,11 +89,30 @@ class GalleryModelTest {
     }
 
     @Test
-    fun crownAccumulatorSupportsConfiguredHundredUnitThreshold() {
-        val accumulator = CrownPageAccumulator(threshold = 100f)
-        assertEquals(0, accumulator.consume(-99.6f, 0))
-        assertEquals(1, accumulator.consume(-0.4f, 1))
-        assertEquals(-1, accumulator.consume(100f, 2))
+    fun crownPhotoThresholdUsesEightyScaledUnits() {
+        val accumulator = CrownPageAccumulator(CROWN_PHOTO_PAGE_THRESHOLD)
+        assertEquals(0, accumulator.consume(scaleCrownDelta(-199f), 0))
+        assertEquals(1, accumulator.consume(scaleCrownDelta(-1f), 1))
+        assertEquals(-2, accumulator.consume(scaleCrownDelta(400f), 2))
+        assertEquals(1, accumulator.consume(scaleCrownDelta(-201f), 3))
+    }
+
+    @Test
+    fun crownQueueClampsByCapacityAndAlbumBounds() {
+        assertEquals(3, queuedPhotoSteps(0, Int.MAX_VALUE, 1, 10))
+        assertEquals(2, queuedPhotoSteps(3, -1, 1, 10))
+        assertEquals(1, queuedPhotoSteps(0, 3, 8, 10))
+        assertEquals(-1, queuedPhotoSteps(0, Int.MIN_VALUE, 1, 10))
+        assertEquals(0, queuedPhotoSteps(0, 1, 9, 10))
+    }
+
+    @Test
+    fun neighborPreviewBudgetScalesWithViewportAndAllocation() {
+        assertEquals(480_000L, neighborPreviewBytes(300, 400))
+        assertEquals(749_952L, neighborPreviewBytes(378, 496))
+        assertEquals(786_432L, neighborPreviewBytes(1080, 1920))
+        assertEquals(100 to 200, previewSizeWithinBytes(100, 200, 80_000, 80_000))
+        assertEquals(50 to 100, previewSizeWithinBytes(100, 200, 160_000, 40_000))
     }
 
     @Test

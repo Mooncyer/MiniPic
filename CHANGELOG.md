@@ -2,6 +2,14 @@
 
 MiniPic follows a lightweight release history. Detailed device and verification notes remain in [`docs/maintenance/DEVELOPMENT_STATUS.md`](docs/maintenance/DEVELOPMENT_STATUS.md).
 
+## [0.1.1] - 2026-11-29
+
+- 普通看图时，相邻图片跟随手指进入；放大后先平移，到上下边缘再净拖超过 20 dp 才切图，距离不足则回弹。
+- 表冠切图阈值由 100 降为 80。相邻图片按视口预取，连续转动逐张切换；加载失败时保留原图。
+- 普通看图与漫画的表冠缩放响应降至原先的 75%。全局灵敏度、滚动和触摸缩放不变。
+- 修复部分适屏 WebP 的邻图预览因硬件位图行对齐超预算而被丢弃、拖动时无法跟手的问题。
+- 51 项 JVM 测试和 OWW211 上 35 项隔离包仪器测试通过。三个 APK 均通过签名、版本和 SHA-256 校验。
+
 ## [0.1.0] - 2026-11-29
 
 - 使用 MiniUI 0.1.0 重制相册、设置及照片操作界面，优化设置页转场，并修复返回相册后双列布局变单列的问题。

@@ -1,6 +1,6 @@
 # MiniPic 发布与签名流程
 
-当前发布目标为 0.1.0（versionCode 10，Git 标签 `v0.1.0`）。下方 0.0.x 的产物及覆盖安装记录仅作历史参考。
+当前发布目标为 0.1.1（versionCode 11，建议 Git 标签 `v0.1.1`）。下方 0.0.x 的产物及覆盖安装记录仅作历史参考。
 
 ## 仓库外签名配置
 
@@ -37,7 +37,7 @@ cd android
 ./gradlew clean testDebugUnitTest lintDebug assembleRelease
 ```
 
-确认环境变量确实指向有效外部配置。没有可用配置时生成的 Release 不可当作已签名交付物。当前 JVM 测试共 47 项，测试和 Lint 的实际结果必须记录，不能以历史构建代替。
+确认环境变量确实指向有效外部配置。没有可用配置时生成的 Release 不可当作已签名交付物。测试和 Lint 的实际结果必须记录，不能以历史构建代替。
 
 输出目录为 `android/app/build/outputs/apk/release/`：
 
@@ -62,7 +62,7 @@ cd android
   .\app\build\outputs\apk\release\app-arm64-v8a-release.apk
 ```
 
-将证书 SHA-256 与本次指定的发布签名证书核对。确认 `applicationId` 为 `mini.pic`、`versionCode` 为 10、`versionName` 为 `0.1.0`。同证书安装可保留应用数据；对于签名不同的旧版本，Android 不允许覆盖更新。重装会清除应用私有设置和缓存，执行前须明确授权。构建成功不代表签名或设备验收已通过。
+将证书 SHA-256 与本次指定的发布签名证书核对。确认 `applicationId` 为 `mini.pic`、`versionCode` 为 11、`versionName` 为 `0.1.1`。同证书安装可保留应用数据；对于签名不同的旧版本，Android 不允许覆盖更新。重装会清除应用私有设置和缓存，执行前须明确授权。构建成功不代表签名或设备验收已通过。
 
 ## 密钥维护
 
@@ -74,7 +74,9 @@ cd android
 
 ## 验收记录
 
-当前最终产物位于 `android/app/build/outputs/apk/release/`：
+0.1.1 使用修复邻图预取后的产物，本地交付目录为 `dist/MiniPic-v0.1.1-webp-fix/`。Universal、armeabi-v7a、arm64-v8a 均通过 APK v1/v2/v3 签名、`mini.pic` / 11 / 0.1.1 版本及 SHA-256 校验。OWW211 上正式版证书匹配，Universal APK 无损覆盖 0.1.0 后成功冷启动；随后覆盖安装邻图预取修复版，35 项隔离包仪器测试通过。
+
+历史产物曾位于 `android/app/build/outputs/apk/release/`：
 
 - `app-universal-release.apk`
 - `app-armeabi-v7a-release.apk`

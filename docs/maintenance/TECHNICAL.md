@@ -55,8 +55,9 @@ android/app/src/test/java/mini/pic/GalleryModelTest.kt
 - EXIF 方向使用统一 raw/oriented 坐标映射；API 23–27 的预览额外应用方向变换。GIF/动画 WebP 为 Animatable 时不叠静态区域，避免冻结帧。预览 bounds 使用 Drawable intrinsic 尺寸，再由 Canvas 比例映射到原图坐标；低分辨率预览仍占完整 fit 区域，不因 bounds 缩放不生效而只占屏幕一角。
 - `fittedPreviewSize` 在解码阶段限制目标尺寸不超过原图，不放大小图，极端宽高比和非法尺寸保证至少 1 像素；最终屏幕 fit 由画布完成。
 - PhotoView 通过 `drawable.callback=this`、`verifyDrawable` 和 `invalidateDrawable` 接入 View 的重绘/调度，动画由 Activity 播放状态、View/窗口可见性和附着状态控制。更换图片停止旧 Animatable 并清回调，detach 时停止动画、取消调度、清回调和 tile。
-- 表冠 VSCROLL/SCROLL/HSCROLL 原始 delta 由 `scaleCrownDelta` 按设置换算：10%–200%，默认40%；普通模式阈值为100，小增量/慢速碎片持续累积，不因空闲清零。达到阈值后立即通过 `requestImageStep` 请求切图，与触摸共用同一请求、解码和动画；不设表冠专用切换间隔。漫画模式仍按“表冠滚动缩放”设置决定缩放或滚动。
-- 普通单图切换以 `pendingViewerIndex ?: viewerIndex` 为基础计算最新目标，经 `requestedPageIndex` 的 Long 运算钳制；取消旧 Future 并清理过期队列，以 generation 拒绝迟到结果。成功解码并绑定后才提交 `viewerIndex`，失败保留当前图片。前进时新 PhotoView 从底部上滑进入、旧图向上移出；返回方向相反，150ms Decelerate 过渡。表冠达到100阈值后和触摸滑动立即进入相同切图流程；两者都可在进行中被更新输入中断并接续最新请求。
+- 表冠 VSCROLL/SCROLL/HSCROLL 由 `scaleCrownDelta` 按设置换算：10%–200%，默认 40%。普通模式阈值为 80；每个阈值对应一页，当前解码或过渡结束后再处理下一步，最多积压三步。反向先抵消积压，必要时取消未提交步骤。普通看图和漫画的表冠缩放增量额外乘 0.75。
+- 普通单图仅在相邻图片加载成功后提交 `viewerIndex`；失败保留当前图及操作 URI。放大时仅将越过平移边界的净距离用于翻页，反向先收回相邻页。松手严格超过 20 dp 时从当前偏移继续，其他情况回弹。两页共用偏移和一个过渡动画，整页约 150 ms。
+- 相邻预览限前后各一张，每张预算为 min(视口像素数 × 4 B, 768 KiB)，实际分配超限则缩小重试或不缓存。API 28+ 邻图使用软件位图解码，避免 GPU 行对齐填充使适屏预览超过预算；动画只预取首帧。静态且符合正常适屏尺寸时可直接转交给当前查看器。尺寸、页面或生命周期变化使旧预取失效。
 - 相册主页“相册”标题点击调用 `finishAndRemoveTask()` 退出应用。
 - 漫画模式为独立 `MangaView` 连续画布：相册内图片按自然数字文件名排序，`1, 2, 10` 不会发生字典序错位；每张图独立按屏幕等宽绘制，相邻图片零间距首尾拼接。
 - 漫画页高先异步读取并建立前缀表；绘制/解码只处理当前视口附近页面，页面 Bitmap 按目标宽度采样并回收远离视口超过 3 页的缓存。单页解码使用约 2MP 像素预算，避免长章节多页高分辨率 Bitmap 同时驻留。

@@ -78,6 +78,24 @@ internal class CrownPageAccumulator(private val threshold: Float = 8f) {
 internal fun requestedPageIndex(index: Int, steps: Int, size: Int): Int =
     if (size <= 0) 0 else (index.toLong() + steps).coerceIn(0L, size.toLong() - 1).toInt()
 
+internal const val CROWN_PHOTO_PAGE_THRESHOLD = 80f
+internal const val CROWN_ZOOM_FACTOR = .75f
+private const val MAX_QUEUED_PHOTO_PAGES = 3
+
+internal fun queuedPhotoSteps(queued: Int, input: Int, base: Int, size: Int): Int {
+    val steps = (queued.toLong() + input).coerceIn(-MAX_QUEUED_PHOTO_PAGES.toLong(), MAX_QUEUED_PHOTO_PAGES.toLong()).toInt()
+    return requestedPageIndex(base, steps, size) - base
+}
+
+internal fun neighborPreviewBytes(width: Int, height: Int): Long =
+    minOf(width.coerceAtLeast(1).toLong() * height.coerceAtLeast(1), 196_608L) * 4L
+
+internal fun previewSizeWithinBytes(width: Int, height: Int, bytes: Long, budget: Long): Pair<Int, Int> {
+    if (bytes <= budget) return width to height
+    val scale = kotlin.math.sqrt(budget.toDouble() / bytes)
+    return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
+}
+
 internal fun fittedPreviewSize(width: Int, height: Int, maxWidth: Int, maxHeight: Int): Pair<Int, Int> {
     val w = width.coerceAtLeast(1)
     val h = height.coerceAtLeast(1)

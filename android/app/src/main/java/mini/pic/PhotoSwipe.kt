@@ -2,18 +2,10 @@ package mini.pic
 
 import kotlin.math.abs
 import kotlin.math.sign
-import kotlin.math.exp
 
 internal const val PHOTO_PAGE_SWIPE_THRESHOLD_DP = 20f
 
-internal fun photoSwipeVisualDistance(distance: Float, maxOffset: Float): Float {
-    val limit = maxOffset.coerceAtLeast(0f)
-    if (limit == 0f || distance == 0f) return 0f
-    val magnitude = limit * (1f - exp(-abs(distance) / limit))
-    return sign(distance) * magnitude
-}
-
-/** Receives only vertical motion left over after the image has panned. */
+/** Tracks finger motion left over after panning, independently of the page's visual position. */
 internal class PhotoSwipe(private val slop: Float) {
     private var x = 0f
     private var y = 0f
@@ -21,20 +13,31 @@ internal class PhotoSwipe(private val slop: Float) {
     var distance = 0f
         private set
 
+    /** Close the open page before applying the remaining reverse motion to the image. */
+    fun closeBeforePan(dy: Float): Float {
+        if (axis != 1 || distance == 0f || dy == 0f || sign(dy) == sign(distance)) return dy
+        val consumed = sign(dy) * minOf(abs(dy), abs(distance))
+        distance += consumed
+        return dy - consumed
+    }
+
     fun drag(dx: Float, dy: Float, unconsumedY: Float): Float {
         x += dx
         y += dy
-        if (axis == 0 && maxOf(abs(x), abs(y)) > slop) {
-            axis = if (abs(y) > abs(x)) 1 else -1
+        if (axis == 0) {
+            axis = when {
+                abs(y) > slop && abs(y) > abs(x) -> 1
+                // A small diagonal wobble should not permanently steal a vertical swipe.
+                abs(x) > slop && abs(x) > abs(y) * 1.25f -> -1
+                else -> 0
+            }
+            if (axis < 0) distance = 0f
         }
         if (axis < 0) return 0f
-        if (dy != 0f) {
-            distance = when {
-                abs(unconsumedY) < 0.01f -> 0f
-                distance != 0f && sign(distance) != sign(unconsumedY) -> unconsumedY
-                else -> distance + unconsumedY
-            }
-        }
+        if (unconsumedY != 0f) {
+            distance = if (axis == 0 && distance != 0f && sign(distance) != sign(unconsumedY))
+                unconsumedY else distance + unconsumedY
+        } else if (axis == 0 && dy != 0f) distance = 0f
         return if (axis == 1) distance else 0f
     }
 

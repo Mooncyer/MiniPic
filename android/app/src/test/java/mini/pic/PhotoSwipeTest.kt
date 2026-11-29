@@ -1,7 +1,6 @@
 package mini.pic
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PhotoSwipeTest {
@@ -25,20 +24,39 @@ class PhotoSwipeTest {
         assertEquals(1, swipe.step(20f))
     }
 
-    @Test fun visualOverscrollUsesNonlinearResistance() {
+    @Test fun exactThresholdAndLastMotion() {
         val swipe = PhotoSwipe(4f)
-        swipe.drag(0f, -100f, -20f)
-        val eased = photoSwipeVisualDistance(swipe.distance, 60f)
-        assertTrue(kotlin.math.abs(eased) < 20f)
-        assertTrue(eased < 0f)
+        swipe.drag(0f, 45f, 20f)
+        assertEquals(0, swipe.step(20f))
+        swipe.drag(0f, .1f, .1f)
+        assertEquals(-1, swipe.step(20f))
+    }
+
+    @Test fun reverseClosesThePageBeforePanning() {
+        val swipe = PhotoSwipe(4f)
+        swipe.drag(0f, -50f, -45f)
+        assertEquals(0f, swipe.closeBeforePan(10f), 0f)
+        assertEquals(-35f, swipe.drag(0f, 10f, 0f), 0f)
+        assertEquals(1, swipe.step(20f))
+        assertEquals(5f, swipe.closeBeforePan(40f), 0f)
+        assertEquals(0f, swipe.drag(0f, 40f, 0f), 0f)
+        assertEquals(0, swipe.step(20f))
+    }
+
+    @Test fun earlyDiagonalMoveDoesNotBlockVerticalSwipe() {
+        val swipe = PhotoSwipe(4f)
+        assertEquals(0f, swipe.drag(6f, -5f, -5f), 0f)
+        assertEquals(-21f, swipe.drag(1f, -16f, -16f), 0f)
+        assertEquals(1, swipe.step(20f))
         swipe.reset()
-        assertEquals(0f, photoSwipeVisualDistance(swipe.distance, 60f), 0f)
+        assertEquals(0, swipe.step(20f))
     }
 
     @Test fun inwardMotionAndHorizontalGesturesDoNotFlipThePage() {
         val swipe = PhotoSwipe(4f)
         swipe.drag(0f, 63f, 63f)
-        swipe.drag(0f, -10f, 0f)
+        val remainder = swipe.closeBeforePan(-50f)
+        swipe.drag(0f, -50f, remainder)
         assertEquals(0, swipe.step(20f))
         swipe.reset()
         swipe.drag(70f, 5f, 5f)
