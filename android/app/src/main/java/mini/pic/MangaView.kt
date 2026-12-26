@@ -5,18 +5,18 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
-import android.view.GestureDetector
 import android.view.MotionEvent
-import android.widget.OverScroller
-import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.View
+import android.widget.OverScroller
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
+
+private const val MANGA_BITMAP_KEEP_RADIUS = 2
 
 interface ViewerSurface {
     fun isAtFitScale(): Boolean
@@ -53,86 +53,39 @@ class MangaView(
     private val pages: List<Pic>,
     private val executor: ExecutorService,
     private val readMetrics: (Pic) -> MangaPageMetrics?,
-    private val loadBitmap: (Pic, Int) -> Bitmap?
+    private val loadBitmap: (Pic, Int) -> Bitmap?,
+    private val initialPage: Int = 0,
 ) : View(context), ViewerSurface {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val drawRect = RectF()
     private val metrics = arrayOfNulls<MangaPageMetrics>(pages.size)
     private val pageTops = FloatArray(pages.size + 1)
     private val bitmaps = hashMapOf<Int, Bitmap>()
     private val bitmapScales = hashMapOf<Int, Float>()
     private val loading = hashSetOf<Int>()
+    private val metricsFutures = mutableListOf<Future<*>>()
+    private val bitmapFutures = hashMapOf<Int, Future<*>>()
     private var contentOffset = 0f
     private var zoom = 1f
     private var panX = 0f
     private var lastX = 0f
     private var lastY = 0f
     private var dragging = false
-    private var doubleTapZooming = false
-    private var doubleTapAnchorX = 0f
-    private var doubleTapAnchorY = 0f
-    private var lastDoubleTapY = 0f
-    private var pinchFocusX = 0f
-    private var pinchFocusY = 0f
     private var velocityTracker: VelocityTracker? = null
     private val scroller = OverScroller(context)
     private var generation = 0L
     private var sizesRequested = false
     private var pendingMetrics = 0
     private var layoutReady = false
+    private var restoredInitialPage = initialPage <= 0
     var onPageChanged: ((Int) -> Unit)? = null
     private var currentPage = -1
 
-    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(event: MotionEvent): Boolean = true
-
-        override fun onDoubleTap(event: MotionEvent): Boolean {
-            if (scaleDetector.isInProgress) return false
-            doubleTapZooming = true
-            return true
-        }
-
-        override fun onDoubleTapEvent(event: MotionEvent): Boolean {
-            if (!doubleTapZooming) return false
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    doubleTapAnchorX = event.x
-                    doubleTapAnchorY = event.y
-                    lastDoubleTapY = event.y
-                }
-                MotionEvent.ACTION_MOVE -> if (event.pointerCount == 1) {
-                    val logScale = (lastDoubleTapY - event.y) * DOUBLE_TAP_ZOOM_RATE
-                    lastDoubleTapY = event.y
-                    if (logScale != 0f) {
-                        applyScale(zoom * exp(logScale), doubleTapAnchorX, doubleTapAnchorY)
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> doubleTapZooming = false
-            }
-            return true
-        }
-    })
-
-    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-            doubleTapZooming = false
-            pinchFocusX = detector.focusX
-            pinchFocusY = detector.focusY
-            return true
-        }
-
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
-            applyScale(
-                zoom * detector.scaleFactor,
-                pinchFocusX,
-                pinchFocusY,
-                detector.focusX,
-                detector.focusY
-            )
-            pinchFocusX = detector.focusX
-            pinchFocusY = detector.focusY
-            return true
-        }
-    })
+    private val zoomGestures = ZoomGestureHelper(
+        context = context,
+        currentScale = { zoom },
+        applyScale = ::applyScale,
+    )
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -155,7 +108,6 @@ class MangaView(
             paint.textSize = 16f * resources.displayMetrics.density
             paint.textAlign = Paint.Align.CENTER
             canvas.drawText(context.getString(R.string.loading_manga), width / 2f, height / 2f, paint)
-            paint.color = Color.WHITE
             paint.textAlign = Paint.Align.LEFT
             return
         }
@@ -169,17 +121,20 @@ class MangaView(
             val bottom = pageTops[index + 1] * zoom
             if (bottom >= contentOffset && visiblePage < 0) visiblePage = index
             bitmaps[index]?.let { bitmap ->
-                val pageWidth = width * zoom
-                val left = (width - pageWidth) / 2f + panX
-                canvas.drawBitmap(bitmap, null, RectF(left, top - contentOffset, left + pageWidth, bottom - contentOffset), paint)
+                if (!bitmap.isRecycled) {
+                    val pageWidth = width * zoom
+                    val left = (width - pageWidth) / 2f + panX
+                    drawRect.set(left, top - contentOffset, left + pageWidth, bottom - contentOffset)
+                    canvas.drawBitmap(bitmap, null, drawRect, paint)
+                }
             }
             index++
         }
         if (visiblePage != currentPage) {
             currentPage = visiblePage
-            if (visiblePage >= 0) onPageChanged?.invoke(visiblePage)
+            if (visiblePage >= 0) post { onPageChanged?.invoke(visiblePage) }
         }
-        recycleFarBitmaps(visiblePage)
+        evictFarBitmaps(visiblePage)
         scheduleVisibleLoads()
     }
 
@@ -187,7 +142,7 @@ class MangaView(
 
     override fun zoomBy(delta: Float) {
         scroller.abortAnimation()
-        applyScale(zoom * exp(delta * .055f), width / 2f, height / 2f)
+        applyScale(zoom * exp(delta * .055f), width / 2f, height / 2f, width / 2f, height / 2f)
     }
 
     private fun applyScale(
@@ -228,8 +183,7 @@ class MangaView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        gestureDetector.onTouchEvent(event)
-        scaleDetector.onTouchEvent(event)
+        zoomGestures.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 scroller.abortAnimation()
@@ -238,20 +192,20 @@ class MangaView(
                 velocityTracker?.addMovement(event)
                 lastX = event.x
                 lastY = event.y
-                dragging = !doubleTapZooming
+                dragging = !zoomGestures.doubleTapZooming
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                doubleTapZooming = false
+                zoomGestures.cancelDoubleTap()
                 dragging = false
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                doubleTapZooming = false
+                zoomGestures.cancelDoubleTap()
                 val remaining = if (event.actionIndex == 0) 1 else 0
                 lastX = event.getX(remaining)
                 lastY = event.getY(remaining)
                 dragging = true
             }
-            MotionEvent.ACTION_MOVE -> if (dragging && !doubleTapZooming && !scaleDetector.isInProgress && event.pointerCount == 1) {
+            MotionEvent.ACTION_MOVE -> if (dragging && !zoomGestures.doubleTapZooming && !zoomGestures.isScaling && event.pointerCount == 1) {
                 velocityTracker?.addMovement(event)
                 val dx = event.x - lastX
                 val dy = event.y - lastY
@@ -280,7 +234,7 @@ class MangaView(
                 velocityTracker?.recycle()
                 velocityTracker = null
                 dragging = false
-                doubleTapZooming = false
+                zoomGestures.cancelDoubleTap()
             }
         }
         return true
@@ -301,21 +255,31 @@ class MangaView(
         pendingMetrics = pages.size
         val token = generation
         pages.forEachIndexed { index, page ->
-            executor.execute {
+            val future = executor.submit {
+                if (token != generation || Thread.currentThread().isInterrupted) return@submit
                 val value = try { readMetrics(page) } catch (_: Exception) { null }
-                if (token != generation) return@execute
+                if (token != generation || Thread.currentThread().isInterrupted) return@submit
                 post {
                     if (token != generation || !isAttachedToWindow) return@post
                     metrics[index] = value?.takeIf { it.width > 0 && it.height > 0 } ?: MangaPageMetrics(1, 1)
                     pendingMetrics--
                     if (pendingMetrics == 0) {
+                        metricsFutures.clear()
                         buildPageOffsets()
                         layoutReady = true
+                        if (!restoredInitialPage) {
+                            restoredInitialPage = true
+                            val clamped = initialPage.coerceIn(pages.indices)
+                            contentOffset = pageTops[clamped] * zoom
+                            currentPage = clamped
+                        }
                         clampPosition()
+                        scheduleVisibleLoads()
                     }
                     invalidate()
                 }
             }
+            metricsFutures += future
         }
     }
 
@@ -355,35 +319,32 @@ class MangaView(
         val token = generation
         val page = pages[index]
         val targetWidth = (width * targetScale).roundToInt().coerceIn(1, 2400)
-        executor.execute {
+        val future = executor.submit {
+            if (token != generation || Thread.currentThread().isInterrupted) return@submit
             val bitmap = try { loadBitmap(page, targetWidth) } catch (_: Exception) { null }
             post {
                 loading -= index
-                if (token != generation || !isAttachedToWindow) {
-                    bitmap?.recycle()
-                    return@post
-                }
+                bitmapFutures.remove(index)
+                if (token != generation || !isAttachedToWindow) return@post
                 if (bitmap != null) {
-                    if (abs(index - currentPage) > 3) {
-                        bitmap.recycle()
+                    if (currentPage >= 0 && abs(index - currentPage) > MANGA_BITMAP_KEEP_RADIUS) {
                         return@post
                     }
-                    bitmaps[index]?.recycle()
                     bitmaps[index] = bitmap
                     bitmapScales[index] = targetScale
                     invalidate()
                 }
             }
         }
+        bitmapFutures[index] = future
     }
 
-    private fun recycleFarBitmaps(center: Int) {
+    private fun evictFarBitmaps(center: Int) {
         if (center < 0) return
         val iterator = bitmaps.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (abs(entry.key - center) > 3) {
-                if (!entry.value.isRecycled) entry.value.recycle()
+            if (abs(entry.key - center) > MANGA_BITMAP_KEEP_RADIUS) {
                 bitmapScales.remove(entry.key)
                 iterator.remove()
             }
@@ -408,7 +369,13 @@ class MangaView(
 
     override fun onDetachedFromWindow() {
         generation++
-        for (bitmap in bitmaps.values) bitmap.recycle()
+        velocityTracker?.recycle()
+        velocityTracker = null
+        metricsFutures.forEach { it.cancel(true) }
+        metricsFutures.clear()
+        bitmapFutures.values.forEach { it.cancel(true) }
+        bitmapFutures.clear()
+        // Drop bitmap references without synchronous recycle() to avoid racing HardwareRenderer frames.
         bitmaps.clear()
         bitmapScales.clear()
         loading.clear()

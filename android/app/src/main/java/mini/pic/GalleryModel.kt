@@ -8,34 +8,48 @@ val SUPPORTED_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif")
 
 data class Pic(val path: String, val folder: String, val modified: Long, val size: Long = 0L)
 
+internal fun isSupportedImageName(name: String): Boolean {
+    val dot = name.lastIndexOf('.')
+    if (dot <= 0 || dot == name.lastIndex) return false
+    return name.substring(dot + 1).lowercase(Locale.US) in SUPPORTED_IMAGE_EXTENSIONS
+}
+
+internal const val DEFAULT_MAX_SCAN_DEPTH = 32
+
 internal class GalleryScanner(
     private val root: File,
-    private val includeHidden: Boolean
+    private val includeHidden: Boolean,
+    private val maxDepth: Int = DEFAULT_MAX_SCAN_DEPTH,
 ) {
     fun scan(): LinkedHashMap<String, MutableList<Pic>> {
         val result = linkedMapOf<String, MutableList<Pic>>()
-        walk(root, result, hashSetOf())
+        val rootCanonical = try { root.canonicalPath.trimEnd(File.separatorChar) } catch (_: Exception) {
+            root.absolutePath.trimEnd(File.separatorChar)
+        }
+        walk(root, rootCanonical, 0, result, hashSetOf())
         return result
     }
 
     private fun walk(
         dir: File,
+        rootCanonical: String,
+        depth: Int,
         result: LinkedHashMap<String, MutableList<Pic>>,
         visited: MutableSet<String>
     ) {
-        if (!dir.isDirectory || (!includeHidden && dir.name.startsWith("."))) return
+        if (depth > maxDepth || !dir.isDirectory || (!includeHidden && dir.name.startsWith("."))) return
         val canonical = try { dir.canonicalPath } catch (_: Exception) { dir.absolutePath }
+        if (!includeHidden && isSkippedSharedFolder(rootCanonical, canonical)) return
         if (!visited.add(canonical)) return
         val files = try { dir.listFiles() } catch (_: Exception) { null } ?: return
         val photos = mutableListOf<Pic>()
         var hasSignature = false
         for (file in files) {
             if (file.isDirectory) {
-                walk(file, result, visited)
+                walk(file, rootCanonical, depth + 1, result, visited)
             } else if (file.name == GALLERY_SIGNATURE) {
                 hasSignature = true
-            } else if (file.extension.lowercase(Locale.US) in SUPPORTED_IMAGE_EXTENSIONS &&
-                (includeHidden || !file.name.startsWith("."))) {
+            } else if (isSupportedImageName(file.name) && (includeHidden || !file.name.startsWith("."))) {
                 photos += Pic(file.absolutePath, dir.absolutePath, file.lastModified(), file.length())
             }
         }
@@ -43,6 +57,14 @@ internal class GalleryScanner(
             photos.sortWith(compareByDescending<Pic> { it.modified }.thenBy { it.path })
             result[dir.absolutePath] = photos
         }
+    }
+
+    private fun isSkippedSharedFolder(rootCanonical: String, dirCanonical: String): Boolean {
+        val prefix = rootCanonical + File.separator
+        if (!dirCanonical.startsWith(prefix)) return false
+        val relative = dirCanonical.removePrefix(prefix).replace(File.separatorChar, '/').lowercase(Locale.US)
+        return relative == "android/data" || relative.startsWith("android/data/") ||
+            relative == "android/obb" || relative.startsWith("android/obb/")
     }
 }
 

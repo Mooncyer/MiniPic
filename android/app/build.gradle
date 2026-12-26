@@ -5,13 +5,24 @@ plugins {
 
 def signingProperties = new Properties()
 def signingPath = System.getenv('MINIPIC_KEYSTORE_PROPERTIES') ?: '../../../MiniPic-signing/keystore.properties'
-def signingFile = rootProject.file(signingPath)
+def signingFile = new File(signingPath).isAbsolute() ? new File(signingPath) : rootProject.file(signingPath)
 if (signingFile.exists()) signingFile.withInputStream { signingProperties.load(it) }
 
 def hasReleaseSigning = signingProperties.getProperty('storeFile') &&
         signingProperties.getProperty('storePassword') &&
         signingProperties.getProperty('keyAlias') &&
         signingProperties.getProperty('keyPassword')
+
+def allowUnsignedRelease = providers.gradleProperty('allowUnsignedRelease').orNull == 'true'
+def isReleasePackagingTask = gradle.startParameter.taskNames.any { task ->
+    def name = task.toLowerCase(Locale.ROOT)
+    name.contains('assemblerelease') || name.contains('bundlerelease') || name.contains('packagerelease')
+}
+if (isReleasePackagingTask && !hasReleaseSigning && !allowUnsignedRelease) {
+    throw new GradleException(
+        'Release signing configuration is missing. Set MINIPIC_KEYSTORE_PROPERTIES or pass -PallowUnsignedRelease=true for unsigned CI checks.'
+    )
+}
 
 android {
     namespace 'mini.pic'
@@ -21,14 +32,16 @@ android {
         manifestPlaceholders = [installedAppLabel: '@string/app_name']
         minSdk 23
         targetSdk 35
-        versionCode 11
-        versionName '0.1.1'
+        versionCode 12
+        versionName '0.1.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     signingConfigs {
         release {
             if (hasReleaseSigning) {
-                storeFile rootProject.file(signingProperties.getProperty('storeFile'))
+                def configuredStore = signingProperties.getProperty('storeFile')
+                def store = new File(configuredStore)
+                storeFile store.isAbsolute() ? store : rootProject.file(configuredStore)
                 storePassword signingProperties.getProperty('storePassword')
                 keyAlias signingProperties.getProperty('keyAlias')
                 keyPassword signingProperties.getProperty('keyPassword')
@@ -59,7 +72,7 @@ android {
 
 dependencies {
     implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.20'
-    implementation 'mini.ui:miniui-view:0.1.0'
+    implementation 'mini.ui:miniui-view:0.1.1'
     implementation 'androidx.recyclerview:recyclerview:1.3.2'
     implementation 'androidx.exifinterface:exifinterface:1.3.7'
     testImplementation 'junit:junit:4.13.2'

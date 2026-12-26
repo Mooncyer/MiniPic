@@ -5,9 +5,26 @@ buildscript {
         classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.20'
     }
 }
-// Extract the supplied Maven publication into Gradle's project cache.
-def archive = file('gradle/miniui-0.1.0-maven.zip')
-def digest = java.security.MessageDigest.getInstance('SHA-256').digest(archive.bytes).encodeHex().toString()
+
+// Verify and extract the bundled MiniUI Maven publication into Gradle's project cache.
+def archive = file('gradle/miniui-0.1.1-maven.zip')
+def expectedDigest = 'e16d4ad607c2585a184ea2f777b8ebd97e8ec404712f08c4daddd73ed3e78dca'
+if (!archive.isFile()) {
+    throw new GradleException("Missing MiniUI Maven archive: ${archive}")
+}
+def messageDigest = java.security.MessageDigest.getInstance('SHA-256')
+archive.withInputStream { input ->
+    def buffer = new byte[8192]
+    int read
+    while ((read = input.read(buffer)) != -1) {
+        messageDigest.update(buffer, 0, read)
+    }
+}
+def digest = messageDigest.digest().encodeHex().toString()
+if (digest != expectedDigest) {
+    throw new GradleException("MiniUI archive SHA-256 mismatch: expected ${expectedDigest}, got ${digest}")
+}
+
 def cache = file('.gradle/miniui')
 def publication = new File(cache, digest)
 if (!publication.isDirectory()) {
@@ -39,4 +56,3 @@ allprojects {
         mavenCentral()
     }
 }
-

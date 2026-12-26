@@ -1,17 +1,11 @@
 package mini.pic
 
-import android.content.Intent
-import android.net.Uri
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
 import java.io.File
 import java.io.IOException
-
-internal fun releasesIntent(): Intent = Intent(
-    Intent.ACTION_VIEW, Uri.parse("https://github.com/Mooncyer/MiniPic/releases")
-).addCategory(Intent.CATEGORY_BROWSABLE)
 
 internal fun photoVisibilityName(name: String, hide: Boolean): String? {
     if (!validAlbumFolderName(name) || name.equals(GALLERY_SIGNATURE, ignoreCase = true) ||

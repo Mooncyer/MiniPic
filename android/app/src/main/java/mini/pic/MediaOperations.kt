@@ -1,0 +1,366 @@
+package mini.pic
+
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.URI
+import java.util.Locale
+
+private const val DEFAULT_TRANSFER_NAME = "image.jpg"
+private val EXTERNAL_IMAGE_MEDIA_PATH = Regex("^/external/images/media/([0-9]+)$")
+
+/** Extract a single safe filename from untrusted provider metadata without path traversal. */
+internal fun sanitizeTransferFileName(raw: String?): String {
+    val leaf = raw
+        ?.substringAfterLast('/')
+        ?.substringAfterLast('\\')
+        ?.trim()
+        .orEmpty()
+    if (leaf.isEmpty() || leaf == "." || leaf == "..") return DEFAULT_TRANSFER_NAME
+    val cleaned = buildString(leaf.length) {
+        for (ch in leaf) {
+            if (ch.code < 32 || ch in "\\/:*?\"<>|") append('_') else append(ch)
+        }
+    }.trim()
+    if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return DEFAULT_TRANSFER_NAME
+    if (cleaned.equals(GALLERY_SIGNATURE, ignoreCase = true) || cleaned.equals(".nomedia", ignoreCase = true)) {
+        val visible = cleaned.trimStart('.')
+        return if (visible.isEmpty() || !validAlbumFolderName(visible)) DEFAULT_TRANSFER_NAME else "copy_$visible"
+    }
+    return if (validAlbumFolderName(cleaned)) cleaned else DEFAULT_TRANSFER_NAME
+}
+
+internal fun isWithinDirectory(parentDir: File, candidate: File): Boolean = try {
+    candidate.canonicalFile.parentFile == parentDir.canonicalFile
+} catch (_: IOException) {
+    false
+} catch (_: SecurityException) {
+    false
+}
+
+internal fun isUnderPrivateAppDir(candidate: File, privateDirs: List<File>): Boolean {
+    val targetPath = try {
+        candidate.canonicalPath
+    } catch (_: IOException) {
+        return true
+    } catch (_: SecurityException) {
+        return true
+    }
+    return privateDirs.any { dir ->
+        val rootPath = try {
+            dir.canonicalPath.trimEnd(File.separatorChar)
+        } catch (_: IOException) {
+            return@any false
+        } catch (_: SecurityException) {
+            return@any false
+        }
+        targetPath == rootPath || targetPath.startsWith(rootPath + File.separator)
+    }
+}
+
+/** Return the numeric ID only for exact external MediaStore image URIs. */
+internal fun externalImageMediaId(uriString: String): Long? = try {
+    val parsed = URI(uriString)
+    if (parsed.scheme != "content" || parsed.authority != "media") return null
+    val match = EXTERNAL_IMAGE_MEDIA_PATH.matchEntire(parsed.rawPath.orEmpty()) ?: return null
+    match.groupValues[1].toLongOrNull()?.takeIf { it > 0L }
+} catch (_: Exception) {
+    null
+}
+
+internal fun mimeFromImageName(name: String): String {
+    val lower = name.lowercase(Locale.ROOT)
+    return when {
+        lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+        lower.endsWith(".png") -> "image/png"
+        lower.endsWith(".webp") -> "image/webp"
+        lower.endsWith(".gif") -> "image/gif"
+        else -> "image/jpeg"
+    }
+}
+
+internal class MediaOperations(
+    private val context: Context,
+    private val storage: File,
+) {
+    private val resolver get() = context.contentResolver
+
+    private fun privateAppDirs(): List<File> = buildList {
+        context.filesDir?.let { files ->
+            add(files)
+            files.parentFile?.let(::add)
+        }
+        context.cacheDir?.let(::add)
+        context.codeCacheDir?.let(::add)
+        context.noBackupFilesDir?.let(::add)
+        if (Build.VERSION.SDK_INT >= 24) {
+            context.dataDir?.let(::add)
+        }
+        context.externalCacheDir?.let(::add)
+        context.getExternalFilesDir(null)?.let(::add)
+    }.distinct()
+
+    fun isAllowedFileUri(uri: Uri): Boolean {
+        if (uri.scheme != "file") return true
+        if (!uri.authority.isNullOrEmpty()) return false
+        val path = uri.path ?: return false
+        return !isUnderPrivateAppDir(File(path), privateAppDirs())
+    }
+
+    fun resolveDisplayName(source: String): String {
+        val uri = Uri.parse(source)
+        val raw = when (uri.scheme) {
+            "content" -> try {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                } ?: uri.lastPathSegment
+            } catch (_: Exception) {
+                uri.lastPathSegment
+            }
+            "file" -> uri.path?.let { File(it).name }
+            else -> File(source).name
+        }
+        return sanitizeTransferFileName(raw)
+    }
+
+    fun openImageStream(uri: Uri): InputStream? = try {
+        if (uri.scheme == "file") {
+            if (!isAllowedFileUri(uri)) null else {
+                val path = uri.path ?: return null
+                val file = File(path)
+                if (!file.isFile || !file.canRead()) null else file.inputStream()
+            }
+        } else {
+            resolver.openInputStream(uri)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    fun openSourceStream(source: String): InputStream? = try {
+        val uri = Uri.parse(source)
+        when (uri.scheme) {
+            "file" -> {
+                if (!isAllowedFileUri(uri)) null else uri.path?.let { File(it).inputStream() }
+            }
+            null -> {
+                val file = File(source)
+                if (isUnderPrivateAppDir(file, privateAppDirs())) null else file.inputStream()
+            }
+            else -> resolver.openInputStream(uri)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    fun copy(albumFolder: String, srcPath: String, fileName: String): Boolean {
+        val relativeFolder = relativeFolderPath(storage, File(albumFolder)) ?: return false
+        val safeRequestedName = sanitizeTransferFileName(fileName)
+        val expectedLength = sourceLength(srcPath)
+        val source = openSourceStream(srcPath) ?: return false
+        if (Build.VERSION.SDK_INT >= 29) {
+            var inserted: Uri? = null
+            try {
+                val safeName = uniqueMediaStoreName(relativeFolder, safeRequestedName)
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                    put(MediaStore.Images.Media.MIME_TYPE, mimeFromImageName(safeName))
+                    put(MediaStore.Images.Media.RELATIVE_PATH, relativeFolder)
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                inserted = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IOException(context.getString(R.string.destination_create_image_failed))
+                val output = resolver.openOutputStream(inserted, "w")
+                    ?: throw IOException(context.getString(R.string.destination_open_image_failed))
+                val copied = source.use { input -> output.use { input.copyTo(it, 64 * 1024) } }
+                if (copied <= 0L || (expectedLength != null && copied != expectedLength)) {
+                    throw IOException(context.getString(R.string.destination_size_mismatch))
+                }
+                val committed = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                if (resolver.update(inserted, committed, null, null) <= 0) {
+                    throw IOException(context.getString(R.string.destination_commit_failed))
+                }
+                return true
+            } catch (_: Exception) {
+                try { inserted?.let { resolver.delete(it, null, null) } } catch (_: Exception) {}
+                try { source.close() } catch (_: Exception) {}
+                return false
+            }
+        }
+
+        var tempFile: File? = null
+        return try {
+            val dir = File(albumFolder)
+            if (!dir.isDirectory && !dir.mkdirs()) {
+                throw IOException(context.getString(R.string.destination_create_album_failed))
+            }
+            val destination = resolveDestName(dir, safeRequestedName)
+            if (!isWithinDirectory(dir, destination)) {
+                throw IOException(context.getString(R.string.destination_write_failed))
+            }
+            val temp = File(dir, ".${destination.name}.${System.nanoTime()}.tmp")
+            tempFile = temp
+            val copied = source.use { input ->
+                FileOutputStream(temp).use { output ->
+                    val count = input.copyTo(output, 64 * 1024)
+                    output.fd.sync()
+                    count
+                }
+            }
+            if (copied <= 0L || temp.length() != copied ||
+                (expectedLength != null && copied != expectedLength) || !temp.renameTo(destination)
+            ) {
+                throw IOException(context.getString(R.string.destination_write_failed))
+            }
+            notifyMediaScanner(destination.absolutePath)
+            true
+        } catch (_: Exception) {
+            try { tempFile?.delete() } catch (_: Exception) {}
+            try { source.close() } catch (_: Exception) {}
+            false
+        }
+    }
+
+    /** Delete via MediaStore content URI when possible, with strict external image matching. */
+    fun delete(path: String): Boolean {
+        val mediaUri = fileToMediaUri(path)
+        if (mediaUri != null) {
+            try { if (resolver.delete(mediaUri, null, null) > 0) return true } catch (_: Exception) {}
+        }
+        if (path.startsWith("content:")) {
+            val parsed = Uri.parse(path)
+            externalImageMediaId(path)?.let { id ->
+                try {
+                    val msUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    if (resolver.delete(msUri, null, null) > 0) return true
+                } catch (_: Exception) {}
+            }
+            try {
+                if (DocumentsContract.isDocumentUri(context, parsed)) {
+                    val deleteUri = DocumentsContract.buildDocumentUri(
+                        parsed.authority, DocumentsContract.getDocumentId(parsed)
+                    )
+                    if (resolver.delete(deleteUri, null, null) > 0) return true
+                }
+            } catch (_: Exception) {}
+            try {
+                if (resolver.delete(parsed, null, null) > 0) return true
+            } catch (_: Exception) {}
+            return false
+        }
+        val parsed = Uri.parse(path)
+        val filePath = when (parsed.scheme) {
+            "file" -> if (!isAllowedFileUri(parsed)) return false else parsed.path ?: return false
+            null -> path
+            else -> return false
+        }
+        if (filePath != path) {
+            fileToMediaUri(filePath)?.let { fileUri ->
+                try { if (resolver.delete(fileUri, null, null) > 0) return true } catch (_: Exception) {}
+            }
+        }
+        val file = File(filePath)
+        if (isUnderPrivateAppDir(file, privateAppDirs())) return false
+        return try {
+            val deleted = file.isFile && file.delete()
+            if (deleted) notifyMediaScanner(file.absolutePath)
+            deleted
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun notifyMediaScanner(vararg paths: String) {
+        if (paths.isEmpty()) return
+        runCatching {
+            MediaScannerConnection.scanFile(context.applicationContext, paths, null, null)
+        }
+    }
+
+    private fun pathToRelative(path: String): String? {
+        val base = storage.absolutePath.trimEnd(File.separatorChar) + File.separator
+        return if (path.startsWith(base)) path.removePrefix(base) else null
+    }
+
+    private fun fileToMediaUri(path: String): Uri? {
+        try {
+            try {
+                val projection = arrayOf(MediaStore.Images.Media._ID)
+                resolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection, MediaStore.Images.Media.DATA + "=?", arrayOf(path), null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cursor.getLong(0))
+                    }
+                }
+            } catch (_: Exception) {}
+
+            val relativePath = pathToRelative(path)?.let {
+                val slash = it.lastIndexOf('/')
+                if (slash >= 0) Pair(it.substring(0, slash), it.substring(slash + 1)) else null
+            }
+            if (relativePath != null && Build.VERSION.SDK_INT >= 29) {
+                val (dir, name) = relativePath
+                try {
+                    val projection = arrayOf(MediaStore.Images.Media._ID)
+                    val sel = "${MediaStore.Images.Media.DISPLAY_NAME}=? AND ${MediaStore.Images.Media.RELATIVE_PATH}=?"
+                    resolver.query(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        projection, sel, arrayOf(name, if (dir.isBlank()) "" else "$dir/"), null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cursor.getLong(0))
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+        return null
+    }
+
+    private fun sourceLength(source: String): Long? = try {
+        val uri = Uri.parse(source)
+        if (uri.scheme == "content") {
+            val length = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index >= 0 && cursor.moveToFirst()) cursor.getLong(index) else -1L
+            } ?: -1L
+            length.takeIf { it >= 0L }
+        } else {
+            if (!isAllowedFileUri(uri)) return null
+            val path = if (uri.scheme == "file") uri.path ?: return null else source
+            val file = File(path)
+            if (isUnderPrivateAppDir(file, privateAppDirs())) null else file.takeIf { it.isFile }?.length()
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun uniqueMediaStoreName(relativeFolder: String, requested: String): String =
+        uniqueFileName(requested) { candidate ->
+            try {
+                resolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Images.Media._ID),
+                    "${MediaStore.Images.Media.DISPLAY_NAME}=? AND ${MediaStore.Images.Media.RELATIVE_PATH}=?",
+                    arrayOf(candidate, relativeFolder), null
+                )?.use { it.moveToFirst() } ?: false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+    private fun resolveDestName(dir: File, name: String): File =
+        File(dir, uniqueFileName(sanitizeTransferFileName(name)) { File(dir, it).exists() })
+}

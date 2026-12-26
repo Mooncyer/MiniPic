@@ -63,6 +63,34 @@ class AlbumFoldersTest {
         assertNull(relocatedAlbumPath(image, source, null))
     }
 
+    @Test fun protectsSystemAndTopLevelCollectionsWhileAllowingNestedAlbums() {
+        val root = storage.root
+        val folders = AlbumFolders(root)
+        val protectedDirs = listOf(
+            File(root, "Android"),
+            File(root, "Android/data"),
+            File(root, "Android/data/com.example"),
+            File(root, "Android/obb"),
+            File(root, "DCIM"),
+            File(root, "Pictures"),
+            File(root, "Download"),
+        )
+        for (dir in protectedDirs) {
+            dir.mkdirs()
+            val marker = File(dir, "keep.jpg").apply { writeText("keep") }
+            assertFalse("Should protect ${dir.path}", folders.canEdit(dir))
+            assertFalse("Should not move ${dir.path}", folders.canMoveToPictures(dir))
+            assertEquals(AlbumEditResult.FAILED, folders.change(dir, null))
+            assertEquals(AlbumEditResult.FAILED, folders.change(dir, File(root, "Renamed-${dir.name}")))
+            assertTrue(marker.isFile)
+        }
+        val nested = File(root, "Pictures/Trips").apply { mkdirs() }
+        val dcimAlbum = File(root, "DCIM/Camera").apply { mkdirs() }
+        assertTrue(folders.canEdit(nested))
+        assertTrue(folders.canEdit(dcimAlbum))
+        assertTrue(folders.canMoveToPictures(dcimAlbum))
+    }
+
     @Test fun mediaGroupingOmitsHiddenDirectoriesWhenHiddenAlbumsAreDisabled() {
         val hidden = Pic("/storage/emulated/0/.hidden/child/image.jpg", "/storage/emulated/0/.hidden/child", 1)
         val public = Pic("/storage/emulated/0/Public/image.jpg", "/storage/emulated/0/Public", 2)

@@ -8,22 +8,21 @@ import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.*
-import android.provider.DocumentsContract
-import androidx.exifinterface.media.ExifInterface
-import java.io.InputStream
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.LruCache
 import android.view.*
 import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import android.graphics.drawable.ColorDrawable
+import mini.ui.CrownDispatcher
+import mini.ui.CrownMode
 import mini.ui.MiniButtonStyle
 import mini.ui.MiniLayout
 import mini.ui.MiniStatus
@@ -32,27 +31,24 @@ import mini.ui.MiniUi
 import java.io.File
 import java.io.IOException
 import org.json.JSONArray
-import org.json.JSONObject
 import java.util.concurrent.Executors
 import kotlin.math.*
 
 private const val SIGNATURE = GALLERY_SIGNATURE
-private const val REGION_OVERSCAN = 1.25f
-private const val REGION_PIXEL_BUDGET = 4_000_000
 internal const val DOUBLE_TAP_ZOOM_RATE = 0.005f
 internal const val IMAGE_SWITCH_ANIM_DURATION_MS = 150L
+private const val COVER_CACHE_MAX_BYTES = 4 * 1024 * 1024
+private const val HOME_SEL_KEY = "home_sel"
 
-data class DetailRequest(
-    val token: Long,
-    val sourceRect: Rect,
-    val sample: Int
-)
-
-data class ImageMetadata(
-    val width: Int,
-    val height: Int,
-    val orientation: Int = ExifInterface.ORIENTATION_NORMAL
-)
+private const val STATE_PAGE = "state_page"
+private const val STATE_PREV_PAGE = "state_prev_page"
+private const val STATE_VIEWER_FOLDER = "state_viewer_folder"
+private const val STATE_VIEWER_PATH = "state_viewer_path"
+private const val STATE_VIEWER_INDEX = "state_viewer_index"
+private const val STATE_ROTATION = "state_rotation"
+private const val STATE_ALBUM_ACTION_FOLDER = "state_album_action_folder"
+private const val STATE_PENDING_OP = "state_pending_op"
+private const val STATE_SETTINGS_SCROLL = "state_settings_scroll"
 
 enum class Page { ALBUMS, SETTINGS, VIEWER, ACTIONS, ALBUM_ACTIONS, PICK_ALBUM, SELECT_ALBUMS }
 
@@ -68,17 +64,30 @@ class MainActivity : Activity() {
     // ── stable page container ──────────────────────────────────────────
     private lateinit var stableRoot: GestureFrameLayout
 
+    private val storageRoot: File by lazy { Environment.getExternalStorageDirectory() }
+    private val mediaOps by lazy { MediaOperations(this, storageRoot) }
+    private val galleryCache by lazy { GalleryCache(filesDir) }
+    private val decoderHelper by lazy {
+        ImageDecoderHelper(
+            resources = resources,
+            openImageStream = mediaOps::openImageStream,
+            contentResolver = contentResolver,
+            onMemoryPressure = { coverCache.evictAll() },
+        )
+    }
+
     private val io = Executors.newSingleThreadExecutor()
-    private val fileIo = Executors.newSingleThreadExecutor()
+    private val fileIo get() = AppExecutors.fileIo
     private val coverIo = Executors.newFixedThreadPool(2)
     private val viewerIo = Executors.newSingleThreadExecutor()
     private val imageIo = java.util.concurrent.ThreadPoolExecutor(
         1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
         java.util.concurrent.LinkedBlockingQueue<Runnable>()
     )
-    private val coverCache = object : LinkedHashMap<String, Bitmap>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>): Boolean = size > 24
+    private val coverCache = object : LruCache<String, Bitmap>(COVER_CACHE_MAX_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
+
     private val albums = linkedMapOf<String, MutableList<Pic>>()
     private var page = Page.ALBUMS
         set(value) {
@@ -92,6 +101,7 @@ class MainActivity : Activity() {
                 }
                 crownPages.reset()
                 viewer?.onViewportChanged = null
+                crownDispatcher.target = null
             }
             field = value
         }
@@ -110,11 +120,13 @@ class MainActivity : Activity() {
     private var scanning = false
     private var animating = false
     private var pendingFileOp: PhotoAction? = null
-    private val albumFolders by lazy { AlbumFolders(Environment.getExternalStorageDirectory()) }
+    private val albumFolders by lazy { AlbumFolders(storageRoot) }
+    private val photoVisibilityFiles by lazy { PhotoVisibilityFiles(storageRoot) }
     private var albumActionFolder: String? = null
     private var albumEditInProgress = false
+    private var photoVisibilityInProgress = false
+    private var activeDialog: Dialog? = null
     private val coverPrefs by lazy { getSharedPreferences("covers", MODE_PRIVATE) }
-
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private val isExternal get() = intent?.action == Intent.ACTION_VIEW && intent?.data != null
     private val mangaMode get() = prefs.getBoolean("mangaMode", false)
@@ -131,6 +143,19 @@ class MainActivity : Activity() {
     private val settingsWarmup = Runnable { prewarmSettingsPage() }
     private var horizontalDragView: View? = null
     private var horizontalGestureActive = false
+    private var pendingRestoreState: PendingRestore? = null
+
+    private data class PendingRestore(
+        val page: Page,
+        val previousPage: Page,
+        val viewerFolder: String?,
+        val viewerPath: String?,
+        val viewerIndex: Int,
+        val rotation: Float,
+        val albumActionFolder: String?,
+        val pendingFileOp: PhotoAction?,
+        val settingsScrollY: Int,
+    )
 
     private fun scheduleSettingsWarmup() {
         if (!isExternal && cachedSettingsPage == null && !isFinishing && !isDestroyed) {
@@ -161,9 +186,17 @@ class MainActivity : Activity() {
             cached.translationX = 0f
             cached.translationY = 0f
             cached.alpha = 1f
+            syncCrownTarget()
             return cached
         }
         return buildSettingsPage().also { cachedSettingsPage = it }
+    }
+
+    private fun dismissActiveDialog() {
+        activeDialog?.let { dialog ->
+            if (dialog.isShowing) runCatching { dialog.dismiss() }
+        }
+        activeDialog = null
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -173,8 +206,6 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         if (!dark) setTheme(R.style.AppThemeLight)
         super.onCreate(state)
-        window.statusBarColor = bg
-        window.navigationBarColor = bg
 
         stableRoot = GestureFrameLayout(this).apply {
             setBackgroundColor(bg)
@@ -203,20 +234,139 @@ class MainActivity : Activity() {
             beforeTouchDown = ::prepareViewerForTouch
         }
         setContentView(stableRoot)
+        applySystemBars(fullscreen = false)
 
         if (isExternal) {
             showExternal(intent.data!!)
             return
         }
-        showAlbums()
+
+        val restored = state?.let(::readPendingRestore)
+        if (restored != null) {
+            applyRestoredState(restored)
+        } else {
+            showAlbums()
+            scheduleSettingsWarmup()
+        }
         loadCache()
         ensurePermissionAndScan()
-        scheduleSettingsWarmup()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(STATE_PAGE, page.name)
+        outState.putString(STATE_PREV_PAGE, previousPage.name)
+        outState.putInt(STATE_VIEWER_INDEX, viewerIndex)
+        val currentPic = viewerPics.getOrNull(viewerIndex)
+        if (currentPic != null && !isExternal) {
+            outState.putString(STATE_VIEWER_FOLDER, currentPic.folder)
+            outState.putString(STATE_VIEWER_PATH, currentPic.path)
+        }
+        outState.putFloat(STATE_ROTATION, rotation)
+        albumActionFolder?.let { outState.putString(STATE_ALBUM_ACTION_FOLDER, it) }
+        pendingFileOp?.let { outState.putString(STATE_PENDING_OP, it.name) }
+        settingsScroll?.scrollY?.let { outState.putInt(STATE_SETTINGS_SCROLL, it) }
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun readPendingRestore(state: Bundle): PendingRestore? {
+        val restoredPage = state.getString(STATE_PAGE)?.let { name ->
+            Page.values().firstOrNull { it.name == name }
+        } ?: return null
+        val restoredPrev = state.getString(STATE_PREV_PAGE)?.let { name ->
+            Page.values().firstOrNull { it.name == name }
+        } ?: Page.ALBUMS
+        val restoredOp = state.getString(STATE_PENDING_OP)?.let { name ->
+            PhotoAction.values().firstOrNull { it.name == name }
+        }
+        return PendingRestore(
+            page = restoredPage,
+            previousPage = restoredPrev,
+            viewerFolder = state.getString(STATE_VIEWER_FOLDER),
+            viewerPath = state.getString(STATE_VIEWER_PATH),
+            viewerIndex = state.getInt(STATE_VIEWER_INDEX, 0),
+            rotation = state.getFloat(STATE_ROTATION, 0f),
+            albumActionFolder = state.getString(STATE_ALBUM_ACTION_FOLDER),
+            pendingFileOp = restoredOp,
+            settingsScrollY = state.getInt(STATE_SETTINGS_SCROLL, 0),
+        )
+    }
+
+    private fun applyRestoredState(restored: PendingRestore) {
+        previousPage = restored.previousPage
+        rotation = restored.rotation
+        pendingFileOp = restored.pendingFileOp
+        albumActionFolder = restored.albumActionFolder
+        when (restored.page) {
+            Page.SETTINGS -> {
+                applySystemBars(false)
+                replaceContent(settingsPage())
+                val scrollY = restored.settingsScrollY
+                if (scrollY > 0) settingsScroll?.post { settingsScroll?.scrollTo(0, scrollY) }
+            }
+            Page.SELECT_ALBUMS -> {
+                applySystemBars(false)
+                showAlbumSelection()
+            }
+            Page.ALBUM_ACTIONS -> {
+                val folder = restored.albumActionFolder
+                if (folder != null) {
+                    applySystemBars(false)
+                    replaceContent(buildAlbumActionsPage(folder))
+                } else showAlbums()
+            }
+            Page.VIEWER, Page.ACTIONS, Page.PICK_ALBUM -> {
+                pendingRestoreState = restored
+                showAlbums()
+            }
+            Page.ALBUMS -> {
+                showAlbums()
+                scheduleSettingsWarmup()
+            }
+        }
+    }
+
+    private fun maybeCompletePendingRestore() {
+        val pending = pendingRestoreState ?: return
+        if (isExternal || page != Page.ALBUMS) {
+            pendingRestoreState = null
+            return
+        }
+        val folder = pending.viewerFolder ?: run {
+            pendingRestoreState = null
+            return
+        }
+        val photos = albums[folder] ?: return
+        if (photos.isEmpty()) {
+            pendingRestoreState = null
+            return
+        }
+        pendingRestoreState = null
+        val index = pending.viewerPath?.let { path -> photos.indexOfFirst { it.path == path } }
+            ?.takeIf { it >= 0 }
+            ?: pending.viewerIndex.coerceIn(photos.indices)
+        previousPage = pending.previousPage
+        viewerPics = photos
+        viewerIndex = index
+        rotation = pending.rotation
+        when (pending.page) {
+            Page.ACTIONS -> replaceContent(buildActionsPage())
+            Page.PICK_ALBUM -> {
+                pendingFileOp = pending.pendingFileOp
+                if (pendingFileOp != null) replaceContent(buildAlbumPickerPage())
+                else replaceContent(buildViewerPage())
+            }
+            else -> replaceContent(buildViewerPage())
+        }
     }
 
     override fun onNewIntent(newIntent: Intent?) {
         super.onNewIntent(newIntent)
         if (newIntent == null) return
+        dismissActiveDialog()
+        pendingFileOp = null
+        albumActionFolder = null
+        pendingRestoreState = null
+        stableRoot.removeCallbacks(settingsWarmup)
         intent = newIntent
         if (newIntent.action == Intent.ACTION_VIEW && newIntent.data != null) {
             showExternal(newIntent.data!!)
@@ -283,20 +433,28 @@ class MainActivity : Activity() {
         activityResumed = true
         viewer?.setPlaybackActive(true)
         prefetchViewerNeighbors()
+        syncCrownTarget()
         if (permissionSettingsRequested) {
             permissionSettingsRequested = false
+            val hadWriteRequest = pendingWriteAction != null
             if (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) {
+                permissionDenied = false
                 scan()
                 pendingWriteAction?.also { pendingWriteAction = null; it() }
             } else {
                 pendingWriteAction = null
-                showPermissionHint()
+                if (hadWriteRequest && hasGalleryReadAccess()) {
+                    toast(getString(R.string.write_permission_denied))
+                } else {
+                    showPermissionHint()
+                }
             }
         }
     }
 
     override fun onPause() {
         activityResumed = false
+        crownDispatcher.target = null
         if (page == Page.VIEWER) {
             photoTouchActive = false
             queuedViewerSteps = 0
@@ -332,12 +490,23 @@ class MainActivity : Activity() {
         if (hasWriteAccess()) {
             onGranted()
         } else if (Build.VERSION.SDK_INT >= 30) {
+            dismissActiveDialog()
             pendingWriteAction = onGranted
-            ui.confirm(
+            val dialog = ui.confirm(
                 getString(R.string.file_permission_title), getString(R.string.file_permission_message),
                 getString(R.string.open_settings), getString(R.string.cancel),
                 onConfirm = ::requestAllFilesAccess,
-            ).apply { setOnCancelListener { pendingWriteAction = null } }.show()
+            ).apply {
+                setOnCancelListener {
+                    pendingWriteAction = null
+                    if (activeDialog === this) activeDialog = null
+                }
+                setOnDismissListener {
+                    if (activeDialog === this) activeDialog = null
+                }
+            }
+            activeDialog = dialog
+            dialog.show()
         } else {
             pendingWriteAction = onGranted
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 10)
@@ -346,7 +515,7 @@ class MainActivity : Activity() {
 
     private fun galleryScanner(includeHidden: Boolean): GalleryScanner? {
         if (Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()) {
-            return GalleryScanner(File("/storage/emulated/0"), includeHidden)
+            return GalleryScanner(storageRoot, includeHidden)
         }
         return null
     }
@@ -392,9 +561,10 @@ class MainActivity : Activity() {
                     (directScanner == null || !photoCoverIsDefinitelyMissing(saved))) return@mapNotNull null
                 folder to saved
             }
-            saveCache(found)
+            galleryCache.save(found)
             runOnUiThread {
                 scanning = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 val changed = !sameGallerySnapshot(albums, found)
                 albums.clear()
                 albums.putAll(found)
@@ -406,26 +576,26 @@ class MainActivity : Activity() {
                 }
                 if (changed) replaceAlbumsGrid()
                 else if (albumAdapter?.itemCount == 1) albumAdapter?.notifyItemChanged(0)
-                if (page == Page.PICK_ALBUM) {
-                    rebuildAlbumPicker()
-                } else if (page == Page.SELECT_ALBUMS) {
-                    rebuildAlbumSelection()
+                when (page) {
+                    Page.PICK_ALBUM -> rebuildAlbumPicker()
+                    Page.SELECT_ALBUMS -> rebuildAlbumSelection()
+                    Page.ALBUMS -> maybeCompletePendingRestore()
+                    else -> Unit
                 }
             }
         }
     }
 
-
     private fun scanMediaStoreImages(includeHidden: Boolean): LinkedHashMap<String, MutableList<Pic>> {
         val all = mutableListOf<Pic>()
-        val projection = arrayOf(
-            MediaStore.Images.Media.DATA,
-            MediaStore.Images.Media.RELATIVE_PATH,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.DATE_MODIFIED,
-            MediaStore.Images.Media.SIZE,
-            MediaStore.Images.Media.MIME_TYPE
-        )
+        val projection = buildList {
+            add(MediaStore.Images.Media.DATA)
+            if (Build.VERSION.SDK_INT >= 29) add(MediaStore.Images.Media.RELATIVE_PATH)
+            add(MediaStore.Images.Media.DISPLAY_NAME)
+            add(MediaStore.Images.Media.DATE_MODIFIED)
+            add(MediaStore.Images.Media.SIZE)
+            add(MediaStore.Images.Media.MIME_TYPE)
+        }.toTypedArray()
         val cursor = try {
             contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -434,7 +604,9 @@ class MainActivity : Activity() {
         } catch (_: Exception) { null } ?: return linkedMapOf()
         cursor.use {
             val dataIndex = it.getColumnIndex(MediaStore.Images.Media.DATA)
-            val relativeIndex = it.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+            val relativeIndex = if (Build.VERSION.SDK_INT >= 29) {
+                it.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+            } else -1
             val nameIndex = it.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
             val modifiedIndex = it.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
             val sizeIndex = it.getColumnIndex(MediaStore.Images.Media.SIZE)
@@ -443,12 +615,13 @@ class MainActivity : Activity() {
                 val name = if (nameIndex >= 0) it.getString(nameIndex) ?: continue else continue
                 if (!includeHidden && name.startsWith(".")) continue
                 val mime = if (mimeIndex >= 0) it.getString(mimeIndex) ?: "" else ""
-                if (!mime.startsWith("image/")) continue
                 val path = if (dataIndex >= 0) it.getString(dataIndex) else null
                 if (path.isNullOrBlank()) continue
+                if (!isSupportedImageName(name) && !isSupportedImageName(File(path).name)) continue
+                if (mime.isNotEmpty() && !mime.startsWith("image/")) continue
                 val folder = if (relativeIndex >= 0) {
                     val relative = it.getString(relativeIndex).orEmpty().trimEnd('/')
-                    File("/storage/emulated/0", relative).absolutePath
+                    File(storageRoot, relative).absolutePath
                 } else File(path).parentFile?.absolutePath ?: continue
                 val modifiedSeconds = if (modifiedIndex >= 0) it.getLong(modifiedIndex) else 0L
                 val size = if (sizeIndex >= 0) it.getLong(sizeIndex) else File(path).length()
@@ -458,66 +631,17 @@ class MainActivity : Activity() {
         return groupGalleryImages(all, includeHidden)
     }
 
-
-    private val CACHE_FILE = "album_cache.json"
-
-    private fun saveCache(snapshot: Map<String, List<Pic>>) {
-        try {
-            val json = JSONArray()
-            for ((folder, photos) in snapshot) {
-                val album = JSONObject().put("folder", folder)
-                val pics = JSONArray()
-                for (pic in photos) {
-                    pics.put(JSONObject()
-                        .put("path", pic.path)
-                        .put("folder", pic.folder)
-                        .put("modified", pic.modified)
-                        .put("size", pic.size))
-                }
-                album.put("photos", pics)
-                json.put(album)
-            }
-            val temp = File(filesDir, "$CACHE_FILE.tmp")
-            temp.writeText(json.toString())
-            val target = File(filesDir, CACHE_FILE)
-            if (!temp.renameTo(target)) {
-                target.writeText(temp.readText())
-                temp.delete()
-            }
-        } catch (_: Exception) {}
-    }
-
     private fun loadCache() {
         val includeHidden = prefs.getBoolean("hidden", false)
         io.execute {
-            val cached = try {
-                val json = JSONArray(openFileInput(CACHE_FILE).bufferedReader().use { it.readText() })
-                linkedMapOf<String, MutableList<Pic>>().apply {
-                    for (i in 0 until json.length()) {
-                        val album = json.getJSONObject(i)
-                        val folder = album.getString("folder")
-                        val photos = mutableListOf<Pic>()
-                        val pics = album.getJSONArray("photos")
-                        for (j in 0 until pics.length()) {
-                            val p = pics.getJSONObject(j)
-                            val path = p.getString("path")
-                            val file = File(path)
-                            if (path.startsWith("content:") || (!includeHidden && hasHiddenPathComponent(path))) continue
-                            if (file.isFile && (p.optLong("size", -1L) == -1L ||
-                                    (file.length() == p.optLong("size") && file.lastModified() == p.optLong("modified")))) {
-                                photos += Pic(path, p.getString("folder"), p.getLong("modified"), file.length())
-                            }
-                        }
-                        if (!includeHidden && hasHiddenPathComponent(folder)) continue
-                        if (photos.isNotEmpty() || File(folder, SIGNATURE).exists()) put(folder, photos)
-                    }
-                }
-            } catch (_: Exception) { linkedMapOf() }
+            val cached = galleryCache.load(includeHidden)
             if (isFinishing || isDestroyed) return@execute
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (albums.isEmpty() && cached.isNotEmpty()) {
                     albums.putAll(cached)
                     replaceAlbumsGrid()
+                    if (page == Page.ALBUMS) maybeCompletePendingRestore()
                 }
             }
         }
@@ -527,18 +651,11 @@ class MainActivity : Activity() {
     //  EDGE SWIPE  (GestureFrameLayout → here)
     // ══════════════════════════════════════════════════════════════════
 
-    /**
-     *  user terminology:
-     *    "左滑" = finger starts from LEFT edge, moves RIGHT → Android Back (global)
-     *    "右滑" = finger starts from RIGHT edge, moves LEFT → enter sub-page with slide
-     */
     private fun onEdgeSwipe(dx: Float, fromLeft: Boolean): Boolean {
         if (animating) return true
         val minSwipe = dp(42)
 
-        // ── left edge → right → BACK ──────────────────────────────
         if (fromLeft && dx > minSwipe) {
-            // Skip animation when back would exit the app (avoids flash)
             val willFinish = page == Page.ALBUMS || (page == Page.VIEWER && isExternal)
             if (willFinish) {
                 onBackPressed()
@@ -553,7 +670,6 @@ class MainActivity : Activity() {
             return true
         }
 
-        // ── right edge → left → ENTER ─────────────────────────────
         if (!fromLeft && dx < -minSwipe) {
             animating = true
             when (page) {
@@ -647,6 +763,7 @@ class MainActivity : Activity() {
     //  PAGE NAVIGATION
     // ══════════════════════════════════════════════════════════════════
 
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
         horizontalDrag.cancel()
         horizontalGestureActive = false
@@ -668,7 +785,6 @@ class MainActivity : Activity() {
             Page.SETTINGS -> if (!animateReturnToAlbums(0f)) restoreAlbumsPage()
             else -> super.onBackPressed()
         }
-        // page is updated inside the methods called above
     }
 
     private fun leaveViewer() {
@@ -677,20 +793,18 @@ class MainActivity : Activity() {
         else replaceContent(settingsPage())
     }
 
-    // ── helpers that also set `page` ──────────────────────────────────
-
     private fun showAlbums() {
         cachedAlbumsPage = null
         page = Page.ALBUMS
         mangaViewer = null
-        updateSystemUi(false)
+        applySystemBars(false)
         replaceContent(buildAlbumsPage())
         scheduleSettingsWarmup()
     }
 
     private fun restoreAlbumsPage() {
         page = Page.ALBUMS
-        updateSystemUi(false)
+        applySystemBars(false)
         val cached = cachedAlbumsPage
         cachedAlbumsPage = null
         if (cached != null) {
@@ -707,6 +821,7 @@ class MainActivity : Activity() {
     }
 
     private fun replaceContent(view: View) {
+        dismissActiveDialog()
         horizontalDrag.cancel()
         horizontalGestureActive = false
         horizontalDragView = null
@@ -714,36 +829,74 @@ class MainActivity : Activity() {
         animating = false
         stableRoot.removeAllViews()
         stableRoot.addView(view, FrameLayout.LayoutParams(-1, -1))
+        syncCrownTarget()
     }
 
-    private fun updateSystemUi(fullscreen: Boolean) {
-        val flags = if (fullscreen)
-            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-        else 0
-        if (window.decorView.systemUiVisibility != flags) window.decorView.systemUiVisibility = flags
+    private fun applySystemBars(fullscreen: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(!fullscreen)
+            window.insetsController?.let { controller ->
+                val lightBars = if (!dark && !fullscreen) {
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                } else 0
+                controller.setSystemBarsAppearance(
+                    lightBars,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                )
+                if (fullscreen) {
+                    controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsets.Type.systemBars())
+                } else {
+                    controller.show(WindowInsets.Type.systemBars())
+                }
+            }
+            if (!fullscreen) {
+                @Suppress("DEPRECATION")
+                window.statusBarColor = bg
+                @Suppress("DEPRECATION")
+                window.navigationBarColor = bg
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            var flags = if (fullscreen) {
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            } else 0
+            if (!dark && !fullscreen) {
+                @Suppress("DEPRECATION")
+                flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                if (Build.VERSION.SDK_INT >= 26) {
+                    @Suppress("DEPRECATION")
+                    flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                }
+            }
+            @Suppress("DEPRECATION")
+            if (window.decorView.systemUiVisibility != flags) window.decorView.systemUiVisibility = flags
+            @Suppress("DEPRECATION")
+            window.statusBarColor = bg
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = bg
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════
     //  ANIMATED TRANSITIONS
     // ══════════════════════════════════════════════════════════════════
 
-    /** Right-edge → left swipe → new page slides in from the right. */
     private fun animateSlideToSettings() {
-        // Detach the album tree before attaching Settings. This keeps the first
-        // transition traversal to one full view hierarchy and preserves the
-        // already-bound grid for the return path.
         cachedAlbumsPage = stableRoot.getChildAt(0)?.also { stableRoot.removeView(it) }
         page = Page.SETTINGS
-        updateSystemUi(false)
+        applySystemBars(false)
         val newView = settingsPage()
         animateSlideInFromX(newView)
     }
 
     private fun animateSlideToActions() {
         page = Page.ACTIONS
-        updateSystemUi(false)
+        applySystemBars(false)
         val newView = buildActionsPage()
         animateSlideInFromX(newView)
     }
@@ -778,6 +931,7 @@ class MainActivity : Activity() {
         settle(newView, true, 0f, duration) {
             old?.let(stableRoot::removeView)
             animating = false
+            syncCrownTarget()
         }
     }
 
@@ -795,11 +949,14 @@ class MainActivity : Activity() {
         cached.translationX = -width + progress
         stableRoot.addView(cached, FrameLayout.LayoutParams(-1, -1))
         page = Page.ALBUMS
-        updateSystemUi(false)
+        applySystemBars(false)
         cached.requestLayout()
         albumGrid?.requestLayout()
         val duration = settleDuration(width - progress, width, 155L)
-        settle(cached, true, 0f, duration) { animating = false }
+        settle(cached, true, 0f, duration) {
+            animating = false
+            syncCrownTarget()
+        }
         return true
     }
 
@@ -809,7 +966,6 @@ class MainActivity : Activity() {
         settle(current, true, width, settleDuration(width - current.translationX, width, 155L), onDone)
     }
 
-
     private fun requestImageStep(step: Int) {
         if (page != Page.VIEWER || mangaViewer != null || isExternal || step == 0 || photoTouchActive) return
         val pending = pendingViewerIndex
@@ -818,7 +974,10 @@ class MainActivity : Activity() {
         if (crownLoad && pending != null && intent != 0L && intent.compareTo(0L) != pending.compareTo(viewerIndex)) {
             val cancelledStep = pending.compareTo(viewerIndex)
             cancelViewerLoads()
-            queuedViewerSteps = queuedPhotoSteps(0, (intent + cancelledStep).coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt(), viewerIndex, viewerPics.size)
+            queuedViewerSteps = queuedPhotoSteps(
+                0, (intent + cancelledStep).coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt(),
+                viewerIndex, viewerPics.size
+            )
         } else {
             queuedViewerSteps = queuedPhotoSteps(queuedViewerSteps, step, base, viewerPics.size)
         }
@@ -874,8 +1033,10 @@ class MainActivity : Activity() {
     private fun attachViewerPhoto(host: FrameLayout, photo: PhotoView) {
         host.addView(photo, FrameLayout.LayoutParams(-1, -1))
         if (host.width > 0 && host.height > 0) {
-            photo.measure(View.MeasureSpec.makeMeasureSpec(host.width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(host.height, View.MeasureSpec.EXACTLY))
+            photo.measure(
+                View.MeasureSpec.makeMeasureSpec(host.width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(host.height, View.MeasureSpec.EXACTLY)
+            )
             photo.layout(0, 0, host.width, host.height)
         }
     }
@@ -889,8 +1050,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun animateViewerOffset(oldPhoto: PhotoView, newPhoto: PhotoView, direction: Int,
-                                    end: Float, fullDuration: Long, finished: () -> Unit) {
+    private fun animateViewerOffset(
+        oldPhoto: PhotoView, newPhoto: PhotoView, direction: Int,
+        end: Float, fullDuration: Long, finished: () -> Unit
+    ) {
         val start = oldPhoto.translationY
         val span = (viewerHost?.height ?: 0).coerceAtLeast(1).toFloat()
         val generation = ++viewerTransitionGeneration
@@ -921,14 +1084,15 @@ class MainActivity : Activity() {
         val host = viewerHost ?: return
         viewerTransitionDirection = direction
         oldPhoto.setPlaybackActive(false)
-        animateViewerOffset(oldPhoto, newPhoto, direction, -direction * host.height.coerceAtLeast(1).toFloat(),
-            IMAGE_SWITCH_ANIM_DURATION_MS) {
+        animateViewerOffset(
+            oldPhoto, newPhoto, direction, -direction * host.height.coerceAtLeast(1).toFloat(),
+            IMAGE_SWITCH_ANIM_DURATION_MS
+        ) {
             host.removeView(oldPhoto)
             viewerTransitionDirection = 0
             drainViewerSteps()
         }
     }
-
 
     private fun cancelViewerLoads() {
         imageLoadGeneration++
@@ -957,7 +1121,6 @@ class MainActivity : Activity() {
         var future: java.util.concurrent.Future<*>? = null
     }
 
-    // Cache and task ownership live on the UI thread; each worker owns its unpublished result.
     private val viewerPreviewCache = mutableMapOf<String, ViewerPreview>()
     private val viewerPrefetchWork = mutableMapOf<String, PrefetchWork>()
     private var awaitingViewerPreview: Pair<String, (ViewerPreview?) -> Unit>? = null
@@ -972,7 +1135,6 @@ class MainActivity : Activity() {
     }
 
     private fun dropViewerPreview(preview: ViewerPreview) {
-        // A frame may still reference a bitmap that was handed to an attached View.
         if (!preview.wasDrawn) releasePreview(preview.drawable)
     }
 
@@ -1054,7 +1216,7 @@ class MainActivity : Activity() {
     private fun decodeViewerNeighbor(path: String, width: Int, height: Int): ViewerPreview? {
         val key = viewerPreviewKey(path, width, height) ?: return null
         val uri = Uri.fromFile(File(path))
-        val metadata = readImageMetadata(uri)
+        val metadata = decoderHelper.readImageMetadata(uri)
         val budget = neighborPreviewBytes(width, height)
         var canPromote = false
         var target = width to height
@@ -1063,7 +1225,6 @@ class MainActivity : Activity() {
             val bitmap = try {
                 if (Build.VERSION.SDK_INT >= 28) {
                     ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(path))) { decoder, info, _ ->
-                        // GPU row padding can exceed the viewport budget even after a smaller retry.
                         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                         val fit = fittedPreviewSize(info.size.width, info.size.height, width, height)
                         val bounded = previewSizeWithinBytes(fit.first, fit.second, fit.first.toLong() * fit.second * 4L, budget)
@@ -1074,8 +1235,11 @@ class MainActivity : Activity() {
                         }
                     }
                 } else {
-                    (decodeLegacyPreview(uri, target.first, target.second, metadata.orientation) as? BitmapDrawable)?.bitmap
+                    (decoderHelper.decodeLegacyPreview(uri, target.first, target.second, metadata.orientation) as? BitmapDrawable)?.bitmap
                 }
+            } catch (_: OutOfMemoryError) {
+                coverCache.evictAll()
+                null
             } catch (_: Exception) { null } ?: return null
             val bytes = bitmap.allocationByteCount.toLong()
             if (Thread.currentThread().isInterrupted || viewerPreviewKey(path, width, height) != key) {
@@ -1101,7 +1265,7 @@ class MainActivity : Activity() {
             else Uri.fromFile(File(path))
         val width = host.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1)
         val height = host.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1)
-        fun commit(metadata: ImageMetadata, drawable: Drawable?, promoted: ViewerPreview? = null) {
+        fun commit(metadata: ImageMetadata, drawable: Drawable?, displayName: String, promoted: ViewerPreview? = null) {
             if (generation != imageLoadGeneration || photo !== viewer || viewerHost !== host || page != Page.VIEWER ||
                 viewerPics.getOrNull(target)?.path != path || isFinishing || isDestroyed) {
                 if (promoted != null) dropViewerPreview(promoted) else releasePreview(drawable)
@@ -1131,33 +1295,38 @@ class MainActivity : Activity() {
             if (direction != 0) lastPageDirection = direction
             bindViewerImage(incoming, uri, metadata, drawable, rotationForLoad)
             incoming.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-            incoming.contentDescription = File(path).name
+            incoming.contentDescription = displayName
             prefetchViewerNeighbors()
             if (oldPhoto != null) animateViewerTransition(oldPhoto, incoming, direction)
             else drainViewerSteps()
         }
         fun decodeForeground() {
             imageLoadFuture = imageIo.submit {
-                val metadata = readImageMetadata(uri)
+                if (!mediaOps.isAllowedFileUri(uri)) {
+                    runOnUiThread { commit(ImageMetadata(1, 1), null, getString(R.string.image_load_failed)) }
+                    return@submit
+                }
+                val displayName = if (uri.scheme == "content") mediaOps.resolveDisplayName(path) else File(uri.path ?: path).name
+                val metadata = decoderHelper.readImageMetadata(uri)
                 if (Thread.currentThread().isInterrupted) return@submit
-                val drawable = decodeDrawable(uri, width, height, metadata.orientation)
+                val drawable = decoderHelper.decodeDrawable(uri, width, height, metadata.orientation)
                 if (Thread.currentThread().isInterrupted || isFinishing || isDestroyed) {
                     releasePreview(drawable)
                     return@submit
                 }
-                runOnUiThread { commit(metadata, drawable) }
+                runOnUiThread { commit(metadata, drawable, displayName) }
             }
         }
         val prepared = dragNeighbor?.takeIf { it.index == target }?.preview
         val preview = prepared ?: takeViewerPreview(pic, width, height)
         if (preview?.canPromote == true) {
-            commit(preview.metadata, preview.drawable, preview)
+            commit(preview.metadata, preview.drawable, File(path).name, preview)
         } else {
             if (prepared == null && preview != null) dropViewerPreview(preview)
             val work = viewerPrefetchWork[path]
             if (work != null && work.width == width && work.height == height) {
                 awaitingViewerPreview = path to { ready ->
-                    if (ready?.canPromote == true) commit(ready.metadata, ready.drawable, ready)
+                    if (ready?.canPromote == true) commit(ready.metadata, ready.drawable, File(path).name, ready)
                     else {
                         ready?.let(::dropViewerPreview)
                         decodeForeground()
@@ -1167,13 +1336,11 @@ class MainActivity : Activity() {
         }
     }
 
-
     private fun releasePreview(drawable: Drawable?) {
         (drawable as? Animatable)?.stop()
         drawable?.callback = null
         (drawable as? BitmapDrawable)?.bitmap?.let { if (!it.isRecycled) it.recycle() }
     }
-
 
     // ══════════════════════════════════════════════════════════════════
     //  BUILD PAGE VIEWS
@@ -1181,11 +1348,10 @@ class MainActivity : Activity() {
 
     private fun buildAlbumsPage(): View {
         page = Page.ALBUMS
-        updateSystemUi(false)
+        applySystemBars(false)
         previousPage = Page.ALBUMS
-        // Keep two columns at the OWW211's 189dp width, respecting round-screen insets.
-        val dimensions = tokens.dimensions
-        val column = MiniUi(this, tokens.copy(dimensions = dimensions.copy(pageMargin = dimensions.spaceXs))).page()
+        // Follow MiniUI 0.1.1 full-width rectangular layout; round screens keep safe insets.
+        val column = ui.page()
         column.addView(ui.header(getString(R.string.albums)).apply {
             contentDescription = getString(R.string.albums_exit_description)
             isFocusable = true
@@ -1195,7 +1361,6 @@ class MainActivity : Activity() {
         val manager = GridLayoutManager(this, 1)
         albumGrid = object : RecyclerView(this) {
             override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-                // Resolve spans before RecyclerView measures and positions any cards.
                 if (View.MeasureSpec.getMode(widthSpec) != View.MeasureSpec.UNSPECIFIED) {
                     val widthPx = View.MeasureSpec.getSize(widthSpec) - paddingLeft - paddingRight
                     val widthDp = widthPx / resources.displayMetrics.density
@@ -1217,7 +1382,6 @@ class MainActivity : Activity() {
         albumAdapter = AlbumAdapter().also { albumGrid!!.adapter = it }
         replaceAlbumsGrid()
         column.addView(albumGrid, LinearLayout.LayoutParams(-1, 0, 1f))
-
         return column
     }
 
@@ -1236,7 +1400,15 @@ class MainActivity : Activity() {
         private var items: List<Pair<String, List<Pic>>> = emptyList()
         val isEmpty get() = items.isEmpty()
 
-        inner class Holder(val host: FrameLayout) : RecyclerView.ViewHolder(host)
+        inner class Holder(val host: FrameLayout) : RecyclerView.ViewHolder(host) {
+            val card = ui.mediaCard().also {
+                host.addView(it, FrameLayout.LayoutParams(-1, -2))
+            }
+            val statusHost = FrameLayout(this@MainActivity).also {
+                host.addView(it, FrameLayout.LayoutParams(-1, -2))
+            }
+            var boundFolder: String? = null
+        }
 
         fun submitList(next: List<Pair<String, List<Pic>>>) {
             val previous = items
@@ -1269,18 +1441,28 @@ class MainActivity : Activity() {
         override fun getItemCount(): Int = if (isEmpty) 1 else items.size
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
-            holder.host.removeAllViews()
             if (isEmpty) {
+                holder.boundFolder = null
+                holder.card.tag = null
+                holder.card.visibility = View.GONE
+                holder.card.bind("", null, null)
+                holder.card.setOnLongClickListener(null)
+                holder.statusHost.visibility = View.VISIBLE
+                holder.statusHost.removeAllViews()
                 val (kind, message) = when {
                     permissionDenied -> MiniStatus.ERROR to R.string.photo_access_required
                     scanning -> MiniStatus.LOADING to R.string.scanning
                     else -> MiniStatus.EMPTY to R.string.no_albums
                 }
-                holder.host.addView(ui.status(kind, getString(message)), FrameLayout.LayoutParams(-1, -2))
+                holder.statusHost.addView(ui.status(kind, getString(message)), FrameLayout.LayoutParams(-1, -2))
                 return
             }
+            holder.statusHost.visibility = View.GONE
+            holder.statusHost.removeAllViews()
+            holder.card.visibility = View.VISIBLE
             val (folder, photos) = items[position]
-            bindAlbumCard(holder.host, folder, photos)
+            holder.boundFolder = folder
+            bindAlbumCard(holder, folder, photos)
         }
     }
 
@@ -1396,7 +1578,6 @@ class MainActivity : Activity() {
             if (albumActionFolder != source.path || page != Page.ALBUM_ACTIONS ||
                 albumEditInProgress || photoVisibilityInProgress) return@ensureWriteAccess
             albumEditInProgress = true
-            // Serialize folder changes with scans so an older scan cannot replace the new snapshot.
             io.execute {
                 val result = albumFolders.change(source, destination)
                 runOnUiThread {
@@ -1431,17 +1612,22 @@ class MainActivity : Activity() {
     private fun updateEditedAlbumSnapshot(source: String, destination: String?) {
         val includeHidden = prefs.getBoolean("hidden", false)
         val snapshot = linkedMapOf<String, MutableList<Pic>>()
+        val staleCoverKeys = mutableListOf<String>()
         for ((folder, photos) in albums) {
-            val newFolder = relocatedAlbumPath(folder, source, destination) ?: continue
-            if (!includeHidden && hasHiddenPathComponent(newFolder)) continue
+            val newFolder = relocatedAlbumPath(folder, source, destination)
+            if (newFolder != folder) {
+                photos.forEach { staleCoverKeys += it.path }
+            }
+            if (newFolder == null || (!includeHidden && hasHiddenPathComponent(newFolder))) continue
             snapshot[newFolder] = if (newFolder == folder) photos.toMutableList() else photos.mapNotNullTo(mutableListOf()) { photo ->
                 val newPath = relocatedAlbumPath(photo.path, source, destination) ?: return@mapNotNullTo null
                 photo.copy(path = newPath, folder = newFolder)
             }
         }
+        staleCoverKeys.forEach { coverCache.remove(it) }
         albums.clear()
         albums.putAll(snapshot)
-        io.execute { saveCache(snapshot) }
+        io.execute { galleryCache.save(snapshot) }
     }
 
     private fun remapAlbumPreferences(source: String, destination: String?) {
@@ -1484,7 +1670,7 @@ class MainActivity : Activity() {
         if (mangaMode && !isExternal) return buildMangaViewerPage()
         mangaViewer = null
         page = Page.VIEWER
-        updateSystemUi(true)
+        applySystemBars(true)
         val host = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         viewerHost = host
         val photo = newViewerPhoto()
@@ -1521,22 +1707,6 @@ class MainActivity : Activity() {
         if (supportsRegionDetail) photo.requestDetailUpdate()
     }
 
-    private fun readImageMetadata(uri: Uri): ImageMetadata {
-        return try {
-            openImageStream(uri)?.use { input ->
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeStream(input, null, bounds)
-                val orientation = try {
-                    openImageStream(uri)?.use { stream ->
-                        ExifInterface(stream).getAttributeInt(
-                            ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-                        )
-                    } ?: ExifInterface.ORIENTATION_NORMAL
-                } catch (_: Exception) { ExifInterface.ORIENTATION_NORMAL }
-                ImageMetadata(bounds.outWidth.coerceAtLeast(1), bounds.outHeight.coerceAtLeast(1), orientation)
-            } ?: ImageMetadata(1, 1)
-        } catch (_: Exception) { ImageMetadata(1, 1) }
-    }
     private fun requestDetailRegion(photo: PhotoView, uri: Uri, request: DetailRequest) {
         if (page != Page.VIEWER || pendingViewerIndex != null || photo !== viewer || photo.hasDetailFor(request)) return
         detailRequestGeneration++
@@ -1545,15 +1715,11 @@ class MainActivity : Activity() {
         detailRequestFuture?.cancel(true)
         val task = Runnable {
             detailRequestFuture = viewerIo.submit {
-                val bitmap = decodeRegion(uri, request.sourceRect, request.sample)
-                if (bitmap == null) return@submit
-                if (isFinishing || isDestroyed) {
-                    bitmap.recycle()
-                    return@submit
-                }
+                if (Thread.currentThread().isInterrupted) return@submit
+                val bitmap = decoderHelper.decodeRegion(uri, request.sourceRect, request.sample) ?: return@submit
+                if (isFinishing || isDestroyed || Thread.currentThread().isInterrupted) return@submit
                 runOnUiThread {
                     if (generation != detailRequestGeneration || photo !== viewer || isFinishing || isDestroyed) {
-                        if (!bitmap.isRecycled) bitmap.recycle()
                         return@runOnUiThread
                     }
                     photo.setDetailBitmap(bitmap, request.sourceRect, request.sample)
@@ -1564,81 +1730,27 @@ class MainActivity : Activity() {
         detailRequestHandler.postDelayed(task, 90L)
     }
 
-    private fun decodeRegion(uri: Uri, requested: Rect, sample: Int): Bitmap? {
-        val stream = openImageStream(uri) ?: return null
-        var decoder: BitmapRegionDecoder? = null
-        return try {
-            decoder = BitmapRegionDecoder.newInstance(stream, false)
-            val current = decoder ?: return null
-            val source = Rect(
-                requested.left.coerceIn(0, current.width - 1),
-                requested.top.coerceIn(0, current.height - 1),
-                requested.right.coerceIn(1, current.width),
-                requested.bottom.coerceIn(1, current.height)
-            )
-            if (source.width() <= 0 || source.height() <= 0) null else {
-                val options = BitmapFactory.Options().apply {
-                    inSampleSize = sample.coerceAtLeast(1)
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                current.decodeRegion(source, options)
-            }
-        } catch (_: Exception) { null }
-        finally {
-            try { decoder?.recycle() } catch (_: Exception) {}
-            try { stream.close() } catch (_: Exception) {}
-        }
-    }
-
-    private fun decodeMangaBitmap(pic: Pic, targetWidth: Int): Bitmap? {
-        val uri = Uri.fromFile(File(pic.path))
-        val metadata = readImageMetadata(uri)
-        val orientedSource = orientedSize(metadata.width, metadata.height, metadata.orientation)
-        val targetHeight = max(1, (targetWidth.toFloat() * orientedSource.second / orientedSource.first).roundToInt())
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        openImageStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        val sample = bitmapSampleSize(bounds.outWidth, bounds.outHeight, targetWidth, targetHeight, 2_000_000)
-        val raw = decodeSampled(uri, max(1, bounds.outWidth / sample), max(1, bounds.outHeight / sample)) ?: return null
-        if (metadata.orientation == ExifInterface.ORIENTATION_NORMAL) return raw
-        val orientedBitmap = orientedSize(raw.width, raw.height, metadata.orientation)
-        val source = floatArrayOf(
-            0f, 0f, raw.width.toFloat(), 0f,
-            raw.width.toFloat(), raw.height.toFloat(), 0f, raw.height.toFloat()
-        )
-        val target = FloatArray(8)
-        for (index in 0 until 4) {
-            val point = mapRawPointToOriented(
-                source[index * 2], source[index * 2 + 1], raw.width.toFloat(), raw.height.toFloat(), metadata.orientation
-            )
-            target[index * 2] = point.first
-            target[index * 2 + 1] = point.second
-        }
-        val matrix = Matrix()
-        if (!matrix.setPolyToPoly(source, 0, target, 0, 4)) return raw
-        val result = Bitmap.createBitmap(orientedBitmap.first, orientedBitmap.second, Bitmap.Config.ARGB_8888)
-        Canvas(result).drawBitmap(raw, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
-        raw.recycle()
-        return result
-    }
-
     private fun buildMangaViewerPage(): View {
         page = Page.VIEWER
-        updateSystemUi(true)
+        applySystemBars(true)
         val host = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val previousPath = viewerPics.getOrNull(viewerIndex)?.path
         val pages = naturalImageOrder(viewerPics)
+        val restoredIndex = previousPath?.let { p -> pages.indexOfFirst { it.path == p } }?.takeIf { it >= 0 } ?: 0
         viewerPics = pages
-        viewerIndex = 0
+        viewerIndex = restoredIndex
         viewer = null
         val manga = MangaView(
             this,
             pages,
             viewerIo,
             readMetrics = { pic ->
-                val metadata = readImageMetadata(Uri.fromFile(File(pic.path)))
+                val metadata = decoderHelper.readImageMetadata(Uri.fromFile(File(pic.path)))
                 val oriented = orientedSize(metadata.width, metadata.height, metadata.orientation)
                 MangaPageMetrics(oriented.first, oriented.second)
             },
-            loadBitmap = { pic, targetWidth -> decodeMangaBitmap(pic, targetWidth) }
+            loadBitmap = { pic, targetWidth -> decoderHelper.decodeMangaBitmap(pic, targetWidth) },
+            initialPage = restoredIndex,
         )
         mangaViewer = manga
         manga.onPageChanged = { index ->
@@ -1647,7 +1759,6 @@ class MainActivity : Activity() {
         host.addView(manga, FrameLayout.LayoutParams(-1, -1))
         return host
     }
-    // ══════════════════════════════════════════════════════════════════
 
     private fun showExternal(uri: Uri) {
         previousPage = Page.ALBUMS
@@ -1667,8 +1778,7 @@ class MainActivity : Activity() {
 
     private fun showPhotoView() {
         if (page != Page.ACTIONS && page != Page.PICK_ALBUM) previousPage = page
-        val building = buildViewerPage()
-        replaceContent(building)
+        replaceContent(buildViewerPage())
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -1732,20 +1842,14 @@ class MainActivity : Activity() {
 
         fileIo.execute {
             val (result, errorDetails) = try {
-                val srcUri = Uri.parse(srcPath)
-                val srcName = if (srcUri.scheme == "content") {
-                    val cursor = contentResolver.query(srcUri, arrayOf("_display_name"), null, null, null)
-                    cursor?.use { if (it.moveToFirst()) it.getString(0) ?: "image.jpg" else "image.jpg" }
-                        ?: srcUri.lastPathSegment ?: "image.jpg"
-                } else if (srcUri.scheme == "file") File(srcUri.path!!).name else File(srcPath).name
-
                 check(op == PhotoAction.COPY || op == PhotoAction.MOVE)
-                if (!mediaStoreCopy(targetFolder, srcPath, srcName)) {
+                val srcName = mediaOps.resolveDisplayName(srcPath)
+                if (!mediaOps.copy(targetFolder, srcPath, srcName)) {
                     throw IOException(getString(R.string.file_write_failed))
                 }
                 when {
                     op == PhotoAction.COPY -> FileOpResult.COPIED
-                    mediaStoreDelete(srcPath) -> FileOpResult.MOVED
+                    mediaOps.delete(srcPath) -> FileOpResult.MOVED
                     else -> FileOpResult.SOURCE_DELETE_FAILED
                 } to null
             } catch (e: Exception) {
@@ -1753,15 +1857,15 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val albumName = File(targetFolder).name.ifBlank { getString(R.string.storage) }
+                val albumLabel = File(targetFolder).name.ifBlank { getString(R.string.storage) }
                 when (result) {
                     FileOpResult.COPIED -> {
-                        toast(getString(R.string.copied_to_album, albumName))
+                        toast(getString(R.string.copied_to_album, albumLabel))
                         scan()
                         showPhotoView()
                     }
                     FileOpResult.MOVED -> {
-                        toast(getString(R.string.moved_to_album, albumName))
+                        toast(getString(R.string.moved_to_album, albumLabel))
                         if (isExternal) finish() else { scan(); showAlbums() }
                     }
                     FileOpResult.SOURCE_DELETE_FAILED -> {
@@ -1780,218 +1884,9 @@ class MainActivity : Activity() {
     }
 
     // ══════════════════════════════════════════════════════════════════
-    //  MediaStore helpers  (bypasses ColorOS UID file isolation)
-    // ══════════════════════════════════════════════════════════════════
-
-    private fun pathToRelative(p: String): String? {
-        val base = Environment.getExternalStorageDirectory().absolutePath + "/"
-        return if (p.startsWith(base)) p.removePrefix(base) else null
-    }
-
-    private fun fileToMediaUri(path: String): Uri? {
-        try {
-            // Try 1: DATA column (deprecated but still available on most devices)
-            try {
-                val projection = arrayOf(MediaStore.Images.Media._ID)
-                val cursor = contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    projection, MediaStore.Images.Media.DATA + "=?", arrayOf(path), null)
-                cursor?.use {
-                    if (it.moveToFirst())
-                        return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it.getLong(0))
-                }
-            } catch (_: Exception) {}
-
-            // Try 2: DISPLAY_NAME + RELATIVE_PATH
-            val relativePath = pathToRelative(path)?.let {
-                val slash = it.lastIndexOf('/')
-                if (slash >= 0) Pair(it.substring(0, slash), it.substring(slash + 1))
-                else null
-            }
-            if (relativePath != null) {
-                val (dir, name) = relativePath
-                try {
-                    val projection = arrayOf(MediaStore.Images.Media._ID)
-                    val sel = "${MediaStore.Images.Media.DISPLAY_NAME}=? AND ${MediaStore.Images.Media.RELATIVE_PATH}=?"
-                    val cursor = contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        projection, sel, arrayOf(name, if (dir.isBlank()) "" else "$dir/"), null)
-                    cursor?.use {
-                        if (it.moveToFirst())
-                            return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it.getLong(0))
-                    }
-                } catch (_: Exception) {}
-            }
-        } catch (_: Exception) {}
-        return null
-    }
-
-    private fun mimeFromName(name: String) = when {
-        name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) -> "image/jpeg"
-        name.endsWith(".png", true) -> "image/png"
-        name.endsWith(".webp", true) -> "image/webp"
-        name.endsWith(".gif", true) -> "image/gif"
-        else -> "image/jpeg"
-    }
-
-    private fun mediaStoreCopy(albumFolder: String, srcPath: String, fileName: String): Boolean {
-        val relativeFolder = relativeFolderPath(
-            Environment.getExternalStorageDirectory(), File(albumFolder)
-        ) ?: return false
-        val expectedLength = sourceLength(srcPath)
-        val source = openSourceStream(srcPath) ?: return false
-        if (Build.VERSION.SDK_INT >= 29) {
-            var inserted: Uri? = null
-            try {
-                val safeName = uniqueMediaStoreName(relativeFolder, fileName)
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
-                    put(MediaStore.Images.Media.MIME_TYPE, mimeFromName(safeName))
-                    put(MediaStore.Images.Media.RELATIVE_PATH, relativeFolder)
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-                inserted = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IOException(getString(R.string.destination_create_image_failed))
-                val output = contentResolver.openOutputStream(inserted, "w")
-                    ?: throw IOException(getString(R.string.destination_open_image_failed))
-                val copied = source.use { input -> output.use { input.copyTo(it, 64 * 1024) } }
-                if (copied <= 0L || (expectedLength != null && copied != expectedLength))
-                    throw IOException(getString(R.string.destination_size_mismatch))
-                val committed = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                if (contentResolver.update(inserted, committed, null, null) <= 0)
-                    throw IOException(getString(R.string.destination_commit_failed))
-                return true
-            } catch (_: Exception) {
-                try { inserted?.let { contentResolver.delete(it, null, null) } } catch (_: Exception) {}
-                try { source.close() } catch (_: Exception) {}
-                return false
-            }
-        }
-
-        var tempFile: File? = null
-        return try {
-            val dir = File(albumFolder)
-            if (!dir.isDirectory && !dir.mkdirs()) throw IOException(getString(R.string.destination_create_album_failed))
-            val destination = resolveDestName(dir, fileName)
-            val temp = File(dir, ".${destination.name}.${System.nanoTime()}.tmp")
-            tempFile = temp
-            val copied = source.use { input ->
-                java.io.FileOutputStream(temp).use { output ->
-                    val count = input.copyTo(output, 64 * 1024)
-                    output.fd.sync()
-                    count
-                }
-            }
-            if (copied <= 0L || temp.length() != copied ||
-                (expectedLength != null && copied != expectedLength) || !temp.renameTo(destination))
-                throw IOException(getString(R.string.destination_write_failed))
-            true
-        } catch (_: Exception) {
-            try { tempFile?.delete() } catch (_: Exception) {}
-            try { source.close() } catch (_: Exception) {}
-            false
-        }
-    }
-
-    private fun sourceLength(source: String): Long? = try {
-        val uri = Uri.parse(source)
-        if (uri.scheme == "content") {
-            val cursor = contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-            val length = cursor?.use {
-                val index = it.getColumnIndex(OpenableColumns.SIZE)
-                if (index >= 0 && it.moveToFirst()) it.getLong(index) else -1L
-            } ?: -1L
-            length.takeIf { it >= 0L }
-        } else {
-            val path = if (uri.scheme == "file") uri.path!! else source
-            File(path).takeIf { it.isFile }?.length()
-        }
-    } catch (_: Exception) { null }
-
-    private fun openSourceStream(source: String) = try {
-        val uri = Uri.parse(source)
-        when (uri.scheme) {
-            "file" -> File(uri.path!!).inputStream()
-            null -> File(source).inputStream()
-            else -> contentResolver.openInputStream(uri)
-        }
-    } catch (_: Exception) { null }
-
-    private fun uniqueMediaStoreName(relativeFolder: String, requested: String): String =
-        uniqueFileName(requested) { candidate ->
-            try {
-                val cursor = contentResolver.query(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    arrayOf(MediaStore.Images.Media._ID),
-                    "${MediaStore.Images.Media.DISPLAY_NAME}=? AND ${MediaStore.Images.Media.RELATIVE_PATH}=?",
-                    arrayOf(candidate, relativeFolder), null
-                )
-                cursor?.use { it.moveToFirst() } ?: false
-            } catch (_: Exception) { false }
-        }
-
-    private fun resolveDestName(dir: File, name: String): File =
-        File(dir, uniqueFileName(name) { File(dir, it).exists() })
-
-    private fun contentUriToMediaId(contentUri: String): Long? {
-        // content://media/external/images/media/123 → 123
-        try {
-            val last = Uri.parse(contentUri).lastPathSegment
-            return last?.toLongOrNull()
-        } catch (_: Exception) { return null }
-    }
-
-    /** Delete via MediaStore content URI (bypasses ColorOS UID isolation). */
-    private fun mediaStoreDelete(path: String): Boolean {
-        // 1) fileToMediaUri → contentResolver.delete (finds by DATA or DISPLAY_NAME+RELATIVE_PATH)
-        val mediaUri = fileToMediaUri(path)
-        if (mediaUri != null) {
-            try { if (contentResolver.delete(mediaUri, null, null) > 0) return true } catch (_: Exception) {}
-        }
-        // 2) If the path itself is a content:// URI, try deleting it directly
-        if (path.startsWith("content:")) {
-            val parsed = Uri.parse(path)
-            // 2a) content://media/external/images/media/N → rebuild proper URI
-            if (parsed.authority == "media") {
-                contentUriToMediaId(path)?.let { id ->
-                    try {
-                        val msUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                        if (contentResolver.delete(msUri, null, null) > 0) return true
-                    } catch (_: Exception) {}
-                }
-            }
-            // 2b) DocumentsContract content URIs
-            try {
-                if (DocumentsContract.isDocumentUri(this, parsed)) {
-                    val deleteUri = DocumentsContract.buildDocumentUri(parsed.authority, DocumentsContract.getDocumentId(parsed))
-                    if (contentResolver.delete(deleteUri, null, null) > 0) return true
-                }
-            } catch (_: Exception) {}
-            // 2c) Try taking write permission then direct delete
-            try {
-                if (contentResolver.delete(parsed, null, null) > 0) return true
-            } catch (_: Exception) {}
-        }
-        val parsed = Uri.parse(path)
-        val filePath = if (parsed.scheme == "file") parsed.path ?: return false
-            else if (parsed.scheme == null) path else return false
-        if (filePath != path) {
-            val fileUri = fileToMediaUri(filePath)
-            if (fileUri != null) {
-                try { if (contentResolver.delete(fileUri, null, null) > 0) return true } catch (_: Exception) {}
-            }
-        }
-        return try {
-            val file = File(filePath)
-            file.isFile && file.delete()
-        } catch (_: Exception) { false }
-    }
-
-    // ══════════════════════════════════════════════════════════════════
     //  HOME ALBUM SELECTION
     // ══════════════════════════════════════════════════════════════════
 
-    private val HOME_SEL_KEY = "home_sel"
-
-    /** Folders to show on home page (JSON in prefs). */
     private fun homeSelectedFolders(): Set<String> {
         val all = prefs.all
         val raw = try { all[HOME_SEL_KEY] as? String } catch (_: Exception) { null }
@@ -2001,7 +1896,6 @@ class MainActivity : Activity() {
                 return (0 until arr.length()).map { arr.getString(it) }.toSet()
             } catch (_: Exception) {}
         }
-        // Migrate old StringSet or return all
         return try {
             (all[HOME_SEL_KEY] as? Set<*>)?.filterIsInstance<String>()?.toSet() ?: albums.keys
         } catch (_: Exception) { albums.keys }
@@ -2028,16 +1922,11 @@ class MainActivity : Activity() {
 
     private fun setAsCover() {
         val pic = viewerPics.getOrNull(viewerIndex) ?: return
-        val folder = pic.folder
-        coverPrefs.edit().putString(folder, pic.path).apply()
+        coverPrefs.edit().putString(pic.folder, pic.path).apply()
         toast(getString(R.string.cover_set))
     }
 
     private fun getCoverPath(folder: String): String? = coverPrefs.getString(folder, null)
-
-    // ══════════════════════════════════════════════════════════════════
-    //  currentUri()
-    // ══════════════════════════════════════════════════════════════════
 
     private fun currentUri(): Uri {
         val path = viewerPics[viewerIndex].path
@@ -2063,9 +1952,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private val photoVisibilityFiles by lazy { PhotoVisibilityFiles(Environment.getExternalStorageDirectory()) }
-    private var photoVisibilityInProgress = false
-
     private fun photoVisibilityTarget(pic: Pic, hide: Boolean): PhotoVisibilityFiles.Target? {
         val path = if (isExternal) {
             val source = Uri.parse(pic.path)
@@ -2087,14 +1973,12 @@ class MainActivity : Activity() {
             viewerPics.getOrNull(index) === pic && intent === openedIntent
 
         ensureWriteAccess {
-            if (!stillAtTarget() || photoVisibilityInProgress || albumEditInProgress) return@ensureWriteAccess
+            if (!stillAtTarget() || photoVisibilityInProgress || albumEditInProgress || !hasWriteAccess()) {
+                return@ensureWriteAccess
+            }
             photoVisibilityInProgress = true
-            // Serialize the rename with filesystem scans; validate again if a scan delayed it.
             io.execute {
-                val canChange = java.util.concurrent.FutureTask<Boolean> { stillAtTarget() && hasWriteAccess() }
-                runOnUiThread(canChange)
-                val result = if (runCatching { canChange.get() }.getOrDefault(false))
-                    photoVisibilityFiles.change(target) else null
+                val result = if (hasWriteAccess()) photoVisibilityFiles.change(target) else null
                 runOnUiThread {
                     photoVisibilityInProgress = false
                     if (isFinishing || isDestroyed || result == null) return@runOnUiThread
@@ -2110,11 +1994,7 @@ class MainActivity : Activity() {
                     }
                 }
                 result?.photo?.let { updated ->
-                    runCatching {
-                        android.media.MediaScannerConnection.scanFile(
-                            applicationContext, arrayOf(File(updated.folder, target.source.name).path, updated.path), null, null,
-                        )
-                    }
+                    mediaOps.notifyMediaScanner(File(updated.folder, target.source.name).path, updated.path)
                 }
             }
         }
@@ -2127,10 +2007,8 @@ class MainActivity : Activity() {
             }
             apply()
         }
-        synchronized(coverCache) {
-            coverCache.remove(oldPath)
-            coverCache.remove(updated.path)
-        }
+        coverCache.remove(oldPath)
+        coverCache.remove(updated.path)
         val includeHidden = prefs.getBoolean("hidden", false)
         val visibleAlbum = includeHidden || !hasHiddenPathComponent(updated.folder)
         val photos = albums[updated.folder].orEmpty().filterNotTo(mutableListOf()) {
@@ -2144,7 +2022,7 @@ class MainActivity : Activity() {
             albums.remove(updated.folder)
         }
         val snapshot = albums.mapValues { (_, items) -> items.toList() }
-        io.execute { saveCache(snapshot) }
+        io.execute { galleryCache.save(snapshot) }
         when (page) {
             Page.ALBUMS -> replaceAlbumsGrid()
             Page.PICK_ALBUM -> rebuildAlbumPicker()
@@ -2188,42 +2066,63 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete() {
-        ui.confirm(
+        val targetPic = viewerPics.getOrNull(viewerIndex) ?: return
+        val targetPath = targetPic.path
+        dismissActiveDialog()
+        val dialog = ui.confirm(
             getString(R.string.delete_photo_title), getString(R.string.delete_photo_message),
             getString(R.string.action_delete), getString(R.string.cancel), destructive = true,
         ) {
-            val p = viewerPics[viewerIndex].path
             fileIo.execute {
-                val ok = mediaStoreDelete(p)
+                val ok = mediaOps.delete(targetPath)
                 if (isFinishing || isDestroyed) return@execute
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     if (ok) {
                         toast(getString(R.string.photo_deleted))
                         if (isExternal) finish() else { scan(); showAlbums() }
                     } else toast(getString(R.string.photo_delete_failed))
                 }
             }
-        }.show()
+        }.apply {
+            setOnDismissListener { if (activeDialog === this) activeDialog = null }
+        }
+        activeDialog = dialog
+        dialog.show()
     }
 
     // ══════════════════════════════════════════════════════════════════
-    //  CROWN  (sensitivity halved: dp(7) → dp(3))
+    //  CROWN  (reuses MiniUI CrownDispatcher for scrollable pages)
     // ══════════════════════════════════════════════════════════════════
 
     private val crownPages = CrownPageAccumulator(threshold = CROWN_PHOTO_PAGE_THRESHOLD)
-    private var crownScrollRemainder = 0f
+    private val crownDispatcher by lazy {
+        CrownDispatcher(mode = CrownMode.OPPO, pixelsPerUnit = currentCrownPixelsPerUnit())
+    }
 
+    private fun currentCrownPixelsPerUnit(): Float = (crownSensitivity * dp(3f)).coerceAtLeast(0.1f)
 
+    private fun syncCrownTarget() {
+        crownDispatcher.pixelsPerUnit = currentCrownPixelsPerUnit()
+        crownDispatcher.target = if (!activityResumed || animating) null else when (page) {
+            Page.ALBUMS -> albumGrid
+            Page.SETTINGS -> settingsScroll
+            Page.ACTIONS, Page.ALBUM_ACTIONS -> actionsScroll
+            Page.PICK_ALBUM -> pickerScroll
+            Page.SELECT_ALBUMS -> selectScroll
+            Page.VIEWER -> null
+        }
+    }
 
     @SuppressLint("InlinedApi")
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
         if (e.action != MotionEvent.ACTION_SCROLL) return super.dispatchGenericMotionEvent(e)
-        var raw = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
-        if (raw == 0f) raw = e.getAxisValue(MotionEvent.AXIS_SCROLL)
-        if (raw == 0f) raw = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
-        val delta = scaleCrownDelta(raw, crownSensitivity)
-        if (delta == 0f) return true
         if (page == Page.VIEWER) {
+            var raw = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            if (raw == 0f) raw = e.getAxisValue(MotionEvent.AXIS_SCROLL)
+            if (raw == 0f) raw = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            val delta = scaleCrownDelta(raw, crownSensitivity)
+            if (delta == 0f) return true
             val manga = mangaViewer
             if (manga != null) {
                 if (prefs.getBoolean("crownZoom", true)) manga.zoomBy(-delta * CROWN_ZOOM_FACTOR)
@@ -2234,21 +2133,10 @@ class MainActivity : Activity() {
                 val steps = crownPages.consume(delta, e.eventTime)
                 if (!photoTouchActive && steps != 0) requestImageStep(steps)
             }
-        } else {
-            val pixels = -delta * dp(3f) + crownScrollRemainder
-            val step = pixels.toInt()
-            crownScrollRemainder = pixels - step
-            when (page) {
-                Page.ALBUMS -> albumGrid?.scrollBy(0, step)
-                Page.SETTINGS -> settingsScroll?.scrollBy(0, step)
-                Page.ACTIONS, Page.ALBUM_ACTIONS -> actionsScroll?.scrollBy(0, step)
-                Page.PICK_ALBUM -> pickerScroll?.scrollBy(0, step)
-                Page.SELECT_ALBUMS -> selectScroll?.scrollBy(0, step)
-                else -> Unit
-            }
+            return true
         }
-        // Non-standard OPPO REL_WHEEL events must not reach incompatible rotary handlers.
-        return true
+        syncCrownTarget()
+        return crownDispatcher.dispatch(e) || super.dispatchGenericMotionEvent(e)
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -2263,8 +2151,9 @@ class MainActivity : Activity() {
                 photos.any { it.path == saved } && File(saved).isFile
         } ?: photos.firstOrNull()?.path
 
-    private fun bindAlbumCard(host: FrameLayout, folder: String, photos: List<Pic>) {
-        val card = ui.mediaCard().apply { tag = folder }
+    private fun bindAlbumCard(holder: AlbumAdapter.Holder, folder: String, photos: List<Pic>) {
+        val card = holder.card
+        card.tag = folder
         val title = albumName(folder)
         val open = {
             if (photos.isNotEmpty()) showViewer(photos, 0, Page.ALBUMS)
@@ -2275,28 +2164,26 @@ class MainActivity : Activity() {
             replaceContent(buildAlbumActionsPage(folder))
             true
         }
-        fun bind(image: Drawable) {
-            card.bind(title, image, open)
-            card.setOnLongClickListener(longPress)
-        }
-        bind(ColorDrawable(tokens.colors.outline))
-        host.addView(card, FrameLayout.LayoutParams(-1, -2))
+        card.bind(title, ColorDrawable(tokens.colors.outline), open)
+        card.setOnLongClickListener(longPress)
         loadCover(coverPath(folder, photos)) { image ->
-            // The holder may have been rebound while decoding was queued.
-            if (card.parent === host) bind(image)
+            if (holder.boundFolder == folder) {
+                card.bind(title, image, open)
+                card.setOnLongClickListener(longPress)
+            }
         }
     }
 
     private fun loadCover(path: String?, show: (Drawable) -> Unit) {
         if (path == null) return
-        val cached = synchronized(coverCache) { coverCache[path] }
+        val cached = coverCache.get(path)
         if (cached != null) {
             show(BitmapDrawable(resources, cached))
             return
         }
         coverIo.execute {
-            val bitmap = decodeSampled(path, 180, 180) ?: return@execute
-            synchronized(coverCache) { coverCache[path] = bitmap }
+            val bitmap = decoderHelper.decodeCoverBitmap(path, 180, 180) ?: return@execute
+            coverCache.put(path, bitmap)
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) show(BitmapDrawable(resources, bitmap))
             }
@@ -2337,7 +2224,7 @@ class MainActivity : Activity() {
     ) { step ->
         prefs.edit().putFloat("crownSensitivity", (step + 1) / 10f).apply()
         crownPages.reset()
-        crownScrollRemainder = 0f
+        crownDispatcher.pixelsPerUnit = currentCrownPixelsPerUnit()
     }.asRow()
 
     private fun themeCard(): View = LinearLayout(this).apply {
@@ -2368,14 +2255,17 @@ class MainActivity : Activity() {
         messageText: CharSequence? = null,
         onCancel: () -> Unit = {},
     ) {
+        dismissActiveDialog()
         val dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        var actionHandled = false
         val padding = dp(tokens.dimensions.spaceMd)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(padding, padding, padding, padding)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(tokens.colors.surface)
+                setColor(tokens.colors.background)
+                setStroke(dp(1).coerceAtLeast(1), tokens.colors.outline)
                 cornerRadius = dp(tokens.dimensions.radius).toFloat()
             }
             addView(TextView(this@MainActivity).apply {
@@ -2395,6 +2285,8 @@ class MainActivity : Activity() {
             input?.let { addView(it.asRow()) }
             actions.forEach { action ->
                 addView(ui.button(getString(action.label), action.style) {
+                    if (actionHandled) return@button
+                    actionHandled = true
                     dialog.dismiss()
                     action.run()
                 }.asRow())
@@ -2402,9 +2294,16 @@ class MainActivity : Activity() {
         }
         dialog.setContentView(pageScroll().apply { addView(panel, FrameLayout.LayoutParams(-1, -2)) })
         dialog.setTitle(title)
-        dialog.setOnCancelListener { onCancel() }
+        dialog.setOnCancelListener {
+            if (activeDialog === dialog) activeDialog = null
+            onCancel()
+        }
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
         dialog.setCanceledOnTouchOutside(false)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        activeDialog = dialog
         dialog.show()
     }
 
@@ -2429,618 +2328,54 @@ class MainActivity : Activity() {
         showMiniDialog(R.string.new_album, input = input, actions = listOf(
             DialogAction(R.string.create) {
                 val name = input.text.toString().trim()
-                if (name.isBlank() || name.contains(Regex("[\\\\/:*?\"<>|]")))
+                if (!validAlbumFolderName(name)) {
                     return@DialogAction toast(getString(R.string.invalid_album_name))
-                val dir = File("/storage/emulated/0/Pictures", name)
-                if (!dir.mkdirs())
-                    return@DialogAction toast(if (dir.exists()) getString(R.string.album_exists) else getString(R.string.album_create_failed))
-                try {
-                    resources.openRawResource(R.raw.minipic_gallery_signature).use { ins ->
-                        File(dir, SIGNATURE).outputStream().use { ins.copyTo(it) }
+                }
+                val dir = File(albumFolders.pictures, name)
+                io.execute {
+                    val outcome = try {
+                        if (!dir.mkdirs()) {
+                            if (dir.exists()) R.string.album_exists else R.string.album_create_failed
+                        } else {
+                            resources.openRawResource(R.raw.minipic_gallery_signature).use { ins ->
+                                File(dir, SIGNATURE).outputStream().use { ins.copyTo(it) }
+                            }
+                            null
+                        }
+                    } catch (_: Exception) {
+                        R.string.album_create_failed
                     }
-                } catch (_: Exception) {}
-                scan()
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (outcome != null) toast(getString(outcome))
+                        scan()
+                    }
+                }
             },
             DialogAction(R.string.cancel, MiniButtonStyle.SECONDARY),
         ))
     }
-    private fun decodeDrawable(uri: Uri, maxWidth: Int, maxHeight: Int, orientation: Int): Drawable? = try {
-        if (Build.VERSION.SDK_INT >= 28) {
-            val source = if (uri.scheme == "file")
-                ImageDecoder.createSource(File(uri.path!!))
-            else ImageDecoder.createSource(contentResolver, uri)
-            ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
-                val target = fittedPreviewSize(info.size.width, info.size.height, maxWidth, maxHeight)
-                if (target.first != info.size.width || target.second != info.size.height) {
-                    decoder.setTargetSize(target.first, target.second)
-                }
-                decoder.isMutableRequired = false
-            }
-        } else {
-            decodeLegacyPreview(uri, maxWidth, maxHeight, orientation)
-        }
-    } catch (_: Exception) { null }
-
-    private fun decodeLegacyPreview(uri: Uri, width: Int, height: Int, orientation: Int): Drawable? {
-        val bitmap = decodeSampled(uri, width, height) ?: return null
-        if (orientation == ExifInterface.ORIENTATION_NORMAL) return BitmapDrawable(resources, bitmap)
-        val oriented = orientedSize(bitmap.width, bitmap.height, orientation)
-        val sourcePoints = floatArrayOf(
-            0f, 0f, bitmap.width.toFloat(), 0f,
-            bitmap.width.toFloat(), bitmap.height.toFloat(), 0f, bitmap.height.toFloat()
-        )
-        val rawCorners = sourcePoints.copyOf()
-        val targetPoints = FloatArray(8)
-        for (i in 0 until 4) {
-            val point = mapRawPointToOriented(
-                rawCorners[i * 2], rawCorners[i * 2 + 1], bitmap.width.toFloat(), bitmap.height.toFloat(), orientation
-            )
-            targetPoints[i * 2] = point.first
-            targetPoints[i * 2 + 1] = point.second
-        }
-        val transform = Matrix()
-        if (!transform.setPolyToPoly(sourcePoints, 0, targetPoints, 0, 4))
-            return BitmapDrawable(resources, bitmap)
-        val output = Bitmap.createBitmap(oriented.first, oriented.second, Bitmap.Config.ARGB_8888)
-        Canvas(output).drawBitmap(bitmap, transform, Paint(Paint.FILTER_BITMAP_FLAG))
-        bitmap.recycle()
-        return BitmapDrawable(resources, output)
-    }
-
-    private fun openImageStream(uri: Uri) = try {
-        if (uri.scheme == "file") {
-            val path = uri.path
-            if (path == null) null else {
-                val file = File(path)
-                if (!file.isFile || !file.canRead()) null else file.inputStream()
-            }
-        } else {
-            contentResolver.openInputStream(uri)
-        }
-    } catch (_: Exception) { null }
-
-    private fun decodeSampled(uri: Uri, width: Int, height: Int): Bitmap? = try {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        openImageStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) null else {
-            val targetScale = minOf(
-                width.toFloat() / bounds.outWidth,
-                height.toFloat() / bounds.outHeight
-            )
-            var sample = 1
-            while (1f / (sample * 2) >= targetScale) sample *= 2
-            val options = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            openImageStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-        }
-    } catch (_: Throwable) { null }
-
-    private fun decodeSampled(path: String, width: Int, height: Int): Bitmap? =
-        decodeSampled(Uri.fromFile(File(path)), width, height)
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
     private fun dp(v: Float) = v * resources.displayMetrics.density
 
     override fun onDestroy() {
-        super.onDestroy()
+        dismissActiveDialog()
         cancelViewerLoads()
         clearViewerPrefetch()
         viewerPrefetchIo.shutdownNow()
         stableRoot.removeCallbacks(settingsWarmup)
+        crownDispatcher.target = null
         cachedSettingsPage = null
         cachedAlbumsPage = null
         crownPages.reset()
         viewer?.setPlaybackActive(false)
         io.shutdownNow()
-        fileIo.shutdownNow()
         coverIo.shutdownNow()
         viewerIo.shutdownNow()
         imageIo.shutdownNow()
-        synchronized(coverCache) { coverCache.clear() }
-    }
-}
-
-// ══════════════════════════════════════════════════════════════════════
-//  GESTURE FRAME LAYOUT  —  edge-swipe detection
-// ══════════════════════════════════════════════════════════════════════
-
-class GestureFrameLayout(context: Context) : FrameLayout(context) {
-    var canDragEdge: ((Boolean) -> Boolean)? = null
-    var onEdgeProgress: ((Float) -> Unit)? = null
-    var onEdgeRelease: ((Float, Boolean, Boolean) -> Unit)? = null
-    var beforeTouchDown: (() -> Unit)? = null
-
-    private var downX = 0f
-    private var downY = 0f
-    private var edge = 0
-    private var dragging = false
-    private val edgeWidth get() = 24 * resources.displayMetrics.density
-    private val slop get() = ViewConfiguration.get(context).scaledTouchSlop
-
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            beforeTouchDown?.invoke()
-            downX = event.x
-            downY = event.y
-            dragging = false
-            edge = when {
-                event.x < edgeWidth && canDragEdge?.invoke(true) == true -> 1
-                event.x > width - edgeWidth && canDragEdge?.invoke(false) == true -> -1
-                else -> 0
-            }
-        }
-        return super.dispatchTouchEvent(event)
-    }
-
-    override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> if (!dragging) edge = 0
-            MotionEvent.ACTION_MOVE -> if (edge != 0) {
-                val dx = (event.x - downX) * edge
-                val dy = abs(event.y - downY)
-                if (dy > slop && dy >= abs(dx)) edge = 0
-                else if (dx > slop) {
-                    dragging = true
-                    onEdgeProgress?.invoke(edgeOffset(event))
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private fun edgeOffset(event: MotionEvent): Float =
-        ((event.x - downX) * edge).coerceIn(0f, width.toFloat()) * edge
-
-    override fun performClick(): Boolean {
-        super.performClick()
-        return true
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_MOVE -> {
-                if (!dragging && edge != 0) onInterceptTouchEvent(event)
-                if (dragging) onEdgeProgress?.invoke(edgeOffset(event))
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
-                if (dragging) {
-                    val cancelled = event.actionMasked != MotionEvent.ACTION_UP
-                    if (!cancelled) onEdgeProgress?.invoke(edgeOffset(event))
-                    onEdgeRelease?.invoke(edgeOffset(event), edge > 0, cancelled)
-                }
-                edge = 0
-                dragging = false
-                if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
-            }
-        }
-        return true
-    }
-}
-
-// ══════════════════════════════════════════════════════════════════════
-//  PHOTO VIEW
-// ══════════════════════════════════════════════════════════════════════
-
-class PhotoView(context: Context) : View(context) {
-    private var drawable: Drawable? = null
-    private var detailBitmap: Bitmap? = null
-    private var detailSource = Rect()
-    private var detailSample = Int.MAX_VALUE
-    private var sourceWidth = 1
-    private var sourceHeight = 1
-    private var rawWidth = 1
-    private var rawHeight = 1
-    private var sourceOrientation = ExifInterface.ORIENTATION_NORMAL
-    private var detailEnabled = false
-    private var fitScale = 1f
-    private var userScale = 1f
-    private var tx = 0f
-    private var ty = 0f
-    private var lastX = 0f
-    private var lastY = 0f
-    private var dragging = false
-    private var doubleTapZooming = false
-    private var doubleTapAnchorX = 0f
-    private var doubleTapAnchorY = 0f
-    private var lastDoubleTapY = 0f
-    private var pinchFocusX = 0f
-    private var pinchFocusY = 0f
-    private var detailToken = 0L
-    private var photoAngle = 0
-    private val verticalSwipe = PhotoSwipe(ViewConfiguration.get(context).scaledTouchSlop.toFloat())
-    private var swipeAllowed = false
-    private val detailMatrix = Matrix()
-    private val detailPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private var detailMatrixValid = false
-
-    var onPageDrag: ((Float) -> Unit)? = null
-    var onPageRelease: ((Int) -> Unit)? = null
-    var onPhotoTouch: ((Boolean) -> Unit)? = null
-    var pageEntryBias = 0f
-        set(value) {
-            if (field == value) return
-            field = value
-            postInvalidateOnAnimation()
-        }
-    var onViewportChanged: ((DetailRequest) -> Unit)? = null
-
-    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(event: MotionEvent): Boolean = true
-
-        override fun onDoubleTap(event: MotionEvent): Boolean {
-            if (scaleDetector.isInProgress) return false
-            doubleTapZooming = true
-            return true
-        }
-
-        override fun onDoubleTapEvent(event: MotionEvent): Boolean {
-            if (!doubleTapZooming) return false
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    doubleTapAnchorX = event.x
-                    doubleTapAnchorY = event.y
-                    lastDoubleTapY = event.y
-                }
-                MotionEvent.ACTION_MOVE -> if (event.pointerCount == 1) {
-                    val logScale = (lastDoubleTapY - event.y) * DOUBLE_TAP_ZOOM_RATE
-                    lastDoubleTapY = event.y
-                    if (logScale != 0f) {
-                        applyScale(userScale * exp(logScale), doubleTapAnchorX, doubleTapAnchorY)
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> doubleTapZooming = false
-            }
-            return true
-        }
-    })
-
-    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-            doubleTapZooming = false
-            pinchFocusX = detector.focusX
-            pinchFocusY = detector.focusY
-            return true
-        }
-
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
-            applyScale(
-                userScale * detector.scaleFactor,
-                pinchFocusX,
-                pinchFocusY,
-                detector.focusX,
-                detector.focusY
-            )
-            pinchFocusX = detector.focusX
-            pinchFocusY = detector.focusY
-            return true
-        }
-    })
-
-    fun setPhotoRotation(degrees: Float) {
-        photoAngle = ((degrees.roundToInt() % 360) + 360) % 360
-        updateFitScale()
-        postInvalidateOnAnimation()
-    }
-
-    private val sideRotated get() = photoAngle == 90 || photoAngle == 270
-    private val displayedWidth get() = if (sideRotated) sourceHeight else sourceWidth
-    private val displayedHeight get() = if (sideRotated) sourceWidth else sourceHeight
-
-    fun setImageSource(width: Int, height: Int, orientation: Int, enableDetail: Boolean) {
-        sourceOrientation = orientation
-        rawWidth = width.coerceAtLeast(1)
-        rawHeight = height.coerceAtLeast(1)
-        val oriented = orientedSize(rawWidth, rawHeight, orientation)
-        sourceWidth = oriented.first.coerceAtLeast(1)
-        sourceHeight = oriented.second.coerceAtLeast(1)
-        detailEnabled = enableDetail
-        updateFitScale()
-    }
-
-    fun setDrawable(value: Drawable?) {
-        (drawable as? Animatable)?.stop()
-        drawable?.callback = null
-        drawable = value
-        drawable?.callback = this
-        userScale = 1f
-        tx = 0f
-        ty = 0f
-        clearDetailBitmap()
-        updateFitScale()
-        invalidate()
-        updatePlayback()
-    }
-
-    override fun verifyDrawable(who: Drawable): Boolean = who === drawable || super.verifyDrawable(who)
-
-    override fun invalidateDrawable(who: Drawable) {
-        if (who === drawable) postInvalidateOnAnimation() else super.invalidateDrawable(who)
-    }
-
-    private var playbackActive = true
-
-    fun setPlaybackActive(active: Boolean) {
-        playbackActive = active
-        updatePlayback()
-    }
-
-    private fun updatePlayback() {
-        val animation = drawable as? Animatable ?: return
-        if (playbackActive && isShown && isAttachedToWindow && windowVisibility == View.VISIBLE) animation.start()
-        else animation.stop()
-    }
-
-    override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        super.onVisibilityChanged(changedView, visibility)
-        updatePlayback()
-    }
-
-    override fun onWindowVisibilityChanged(visibility: Int) {
-        super.onWindowVisibilityChanged(visibility)
-        updatePlayback()
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        drawable?.callback = this
-        updatePlayback()
-    }
-
-    fun hasDetailFor(request: DetailRequest): Boolean =
-        detailBitmap != null && detailSample <= request.sample &&
-            detailSource.left <= request.sourceRect.left && detailSource.top <= request.sourceRect.top &&
-            detailSource.right >= request.sourceRect.right && detailSource.bottom >= request.sourceRect.bottom
-
-    fun setDetailBitmap(value: Bitmap, sourceRect: Rect, sample: Int) {
-        clearDetailBitmap()
-        detailBitmap = value
-        detailSource = Rect(sourceRect)
-        detailSample = sample.coerceAtLeast(1)
-        updateDetailMatrix(value)
-        postInvalidateOnAnimation()
-    }
-
-    private fun clearDetailBitmap() {
-        detailBitmap?.let { if (!it.isRecycled) it.recycle() }
-        detailBitmap = null
-        detailSource.setEmpty()
-        detailMatrixValid = false
-        detailSample = Int.MAX_VALUE
-    }
-
-    private fun updateFitScale() {
-        if (width > 0 && height > 0 && sourceWidth > 0 && sourceHeight > 0) {
-            fitScale = min(width.toFloat() / displayedWidth, height.toFloat() / displayedHeight)
-            clamp()
-        }
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        updateFitScale()
-        requestDetailUpdate()
-    }
-
-    fun hasImage() = drawable != null
-
-    fun isAtFitScale() = userScale <= 1.015f
-
-    fun zoomBy(delta: Float) {
-        val targetScale = (userScale * exp(delta * .055f)).coerceIn(.1f, 20f)
-        applyScale(targetScale, width / 2f, height / 2f)
-    }
-
-    private fun applyScale(
-        targetScale: Float,
-        anchorX: Float,
-        anchorY: Float,
-        targetX: Float = anchorX,
-        targetY: Float = anchorY
-    ) {
-        val boundedScale = targetScale.coerceIn(.1f, 20f)
-        val factor = boundedScale / userScale
-        if (factor.isFinite() && factor > 0f) {
-            tx = targetX - width / 2f - (anchorX - width / 2f - tx) * factor
-            ty = targetY - height / 2f - (anchorY - height / 2f - ty) * factor
-        }
-        userScale = boundedScale
-        clamp()
-        invalidate()
-        requestDetailUpdate()
-    }
-
-    fun requestDetailUpdate() {
-        if (!detailEnabled || sourceWidth <= 1 || sourceHeight <= 1 || width <= 0 || height <= 0) return
-        if (userScale <= 1.12f) {
-            if (detailBitmap != null) {
-                clearDetailBitmap()
-                invalidate()
-            }
-            return
-        }
-        val totalScale = (fitScale * userScale).coerceAtLeast(.0001f)
-        val viewportWidth = (if (sideRotated) height else width) / totalScale
-        val viewportHeight = (if (sideRotated) width else height) / totalScale
-        val localX = when (photoAngle) { 90 -> ty; 180 -> -tx; 270 -> -ty; else -> tx }
-        val localY = when (photoAngle) { 90 -> -tx; 180 -> -ty; 270 -> tx; else -> ty }
-        val centerX = sourceWidth / 2f - localX / totalScale
-        val centerY = sourceHeight / 2f - localY / totalScale
-        val overscanWidth = viewportWidth * REGION_OVERSCAN
-        val overscanHeight = viewportHeight * REGION_OVERSCAN
-        val displayRect = ImageRect(
-            (centerX - overscanWidth / 2f).roundToInt().coerceIn(0, sourceWidth - 1),
-            (centerY - overscanHeight / 2f).roundToInt().coerceIn(0, sourceHeight - 1),
-            (centerX + overscanWidth / 2f).roundToInt().coerceIn(1, sourceWidth),
-            (centerY + overscanHeight / 2f).roundToInt().coerceIn(1, sourceHeight)
-        )
-        if (displayRect.width <= 0 || displayRect.height <= 0) return
-        val rawRectModel = orientedRectToRaw(displayRect, rawWidth, rawHeight, sourceOrientation)
-        val rawRect = Rect(
-            rawRectModel.left.coerceIn(0, rawWidth - 1),
-            rawRectModel.top.coerceIn(0, rawHeight - 1),
-            rawRectModel.right.coerceIn(1, rawWidth),
-            rawRectModel.bottom.coerceIn(1, rawHeight)
-        )
-        val sample = gallerySampleSize(rawRect.width(), rawRect.height(), REGION_PIXEL_BUDGET)
-        val request = DetailRequest(++detailToken, rawRect, sample)
-        if (!hasDetailFor(request)) onViewportChanged?.invoke(request)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        canvas.save()
-        val letterbox = (height - displayedHeight * fitScale * userScale).coerceAtLeast(0f) / 2f
-        canvas.translate(width / 2f + tx, height / 2f + ty + letterbox * pageEntryBias)
-        if (photoAngle != 0) canvas.rotate(photoAngle.toFloat())
-        canvas.scale(fitScale * userScale, fitScale * userScale)
-        drawPreview(canvas)
-        drawDetail(canvas)
-        canvas.restore()
-    }
-
-    private fun drawPreview(canvas: Canvas) {
-        val preview = drawable ?: return
-        val previewWidth = preview.intrinsicWidth.coerceAtLeast(1)
-        val previewHeight = preview.intrinsicHeight.coerceAtLeast(1)
-        canvas.save()
-        canvas.translate(-sourceWidth / 2f, -sourceHeight / 2f)
-        canvas.scale(sourceWidth.toFloat() / previewWidth, sourceHeight.toFloat() / previewHeight)
-        preview.setBounds(0, 0, previewWidth, previewHeight)
-        preview.draw(canvas)
-        canvas.restore()
-    }
-
-    private fun updateDetailMatrix(bitmap: Bitmap) {
-        val srcPoints = floatArrayOf(
-            0f, 0f, bitmap.width.toFloat(), 0f,
-            bitmap.width.toFloat(), bitmap.height.toFloat(), 0f, bitmap.height.toFloat()
-        )
-        val rawPoints = floatArrayOf(
-            detailSource.left.toFloat(), detailSource.top.toFloat(),
-            detailSource.right.toFloat(), detailSource.top.toFloat(),
-            detailSource.right.toFloat(), detailSource.bottom.toFloat(),
-            detailSource.left.toFloat(), detailSource.bottom.toFloat()
-        )
-        val displayPoints = FloatArray(8)
-        for (i in 0 until 4) {
-            val mapped = mapRawPointToOriented(
-                rawPoints[i * 2], rawPoints[i * 2 + 1], rawWidth.toFloat(), rawHeight.toFloat(), sourceOrientation
-            )
-            displayPoints[i * 2] = mapped.first - sourceWidth / 2f
-            displayPoints[i * 2 + 1] = mapped.second - sourceHeight / 2f
-        }
-        detailMatrixValid = detailMatrix.setPolyToPoly(srcPoints, 0, displayPoints, 0, 4)
-    }
-
-    private fun drawDetail(canvas: Canvas) {
-        val bitmap = detailBitmap ?: return
-        if (detailMatrixValid && !bitmap.isRecycled) canvas.drawBitmap(bitmap, detailMatrix, detailPaint)
-    }
-
-    override fun performClick(): Boolean {
-        super.performClick()
-        return true
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        gestureDetector.onTouchEvent(event)
-        scaleDetector.onTouchEvent(event)
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                lastX = event.rawX
-                lastY = event.rawY
-                verticalSwipe.reset()
-                onPhotoTouch?.invoke(true)
-                swipeAllowed = !doubleTapZooming && event.pointerCount == 1 && onPageRelease != null
-                dragging = userScale > 1f && !doubleTapZooming
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                doubleTapZooming = false
-                dragging = false
-                cancelPhotoSwipe()
-            }
-            MotionEvent.ACTION_POINTER_UP -> {
-                doubleTapZooming = false
-                val remaining = if (event.actionIndex == 0) 1 else 0
-                lastX = event.getX(remaining) + event.rawX - event.x
-                lastY = event.getY(remaining) + event.rawY - event.y
-                dragging = userScale > 1f
-            }
-            MotionEvent.ACTION_MOVE -> movePhoto(event)
-            MotionEvent.ACTION_UP -> {
-                if (swipeAllowed) {
-                    movePhoto(event)
-                    val threshold = PHOTO_PAGE_SWIPE_THRESHOLD_DP * resources.displayMetrics.density
-                    onPageRelease?.invoke(verticalSwipe.step(threshold))
-                }
-                swipeAllowed = false
-                verticalSwipe.reset()
-                dragging = false
-                onPhotoTouch?.invoke(false)
-                performClick()
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                dragging = false
-                doubleTapZooming = false
-                cancelPhotoSwipe()
-                onPhotoTouch?.invoke(false)
-            }
-        }
-        return true
-    }
-
-    private fun cancelPhotoSwipe() {
-        if (swipeAllowed) onPageRelease?.invoke(0)
-        swipeAllowed = false
-        verticalSwipe.reset()
-    }
-
-    private fun movePhoto(event: MotionEvent) {
-        val dx = event.rawX - lastX
-        val dy = event.rawY - lastY
-        lastX = event.rawX
-        lastY = event.rawY
-        if (doubleTapZooming || scaleDetector.isInProgress || event.pointerCount != 1) {
-            cancelPhotoSwipe()
-            return
-        }
-        if (dx == 0f && dy == 0f) return
-        val panY = if (swipeAllowed) verticalSwipe.closeBeforePan(dy) else dy
-        val priorTy = ty
-        if (dragging) {
-            val priorTx = tx
-            tx += dx
-            ty += panY
-            clamp()
-            if (priorTx != tx || priorTy != ty) {
-                postInvalidateOnAnimation()
-                requestDetailUpdate()
-            }
-        }
-        if (swipeAllowed) onPageDrag?.invoke(verticalSwipe.drag(dx, dy, panY - (ty - priorTy)))
-    }
-
-    private fun clamp() {
-        val scale = fitScale * userScale
-        val maxX = max(0f, (displayedWidth * scale - width) / 2f)
-        val maxY = max(0f, (displayedHeight * scale - height) / 2f)
-        tx = tx.coerceIn(-maxX, maxX)
-        ty = ty.coerceIn(-maxY, maxY)
-    }
-
-
-    override fun onDetachedFromWindow() {
-        animate().cancel()
-        (drawable as? Animatable)?.stop()
-        drawable?.let { unscheduleDrawable(it) }
-        drawable?.callback = null
-        drawable = null
-        onViewportChanged = null
-        clearDetailBitmap()
-        super.onDetachedFromWindow()
+        coverCache.evictAll()
+        super.onDestroy()
     }
 }

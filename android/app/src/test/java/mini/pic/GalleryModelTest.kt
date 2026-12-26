@@ -359,6 +359,29 @@ class GalleryModelTest {
     }
 
     @Test
+    fun scannerSkipsAndroidDataObbAndRespectsMaxDepth() {
+        val root = temporaryFolder.newFolder("storage")
+        val appData = File(root, "Android/data/com.example/cache").apply { mkdirs() }
+        File(appData, "cached.png").writeBytes(byteArrayOf(1))
+        val appObb = File(root, "Android/obb/com.example").apply { mkdirs() }
+        File(appObb, "asset.jpg").writeBytes(byteArrayOf(1))
+        val shallow = File(root, "a").apply { mkdirs() }
+        File(shallow, "ok.JPG").writeBytes(byteArrayOf(1))
+        val deep = File(root, "a/b/c").apply { mkdirs() }
+        File(deep, "too-deep.jpg").writeBytes(byteArrayOf(1))
+
+        val result = GalleryScanner(root, includeHidden = false, maxDepth = 1).scan()
+
+        assertTrue(result.containsKey(shallow.absolutePath))
+        assertFalse(result.containsKey(appData.absolutePath))
+        assertFalse(result.containsKey(appObb.absolutePath))
+        assertFalse(result.containsKey(deep.absolutePath))
+        assertFalse(isSupportedImageName(".jpg"))
+        assertTrue(isSupportedImageName(".hidden.jpg"))
+        assertTrue(isSupportedImageName("cover.WebP"))
+    }
+
+    @Test
     fun snapshotComparisonDetectsSameCountReplacementAndMetadataChange() {
         val old = mapOf("album" to listOf(Pic("old.jpg", "album", 10, 100)))
         val replacement = mapOf("album" to listOf(Pic("new.jpg", "album", 10, 100)))
