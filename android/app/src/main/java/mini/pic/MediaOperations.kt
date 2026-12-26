@@ -69,13 +69,15 @@ internal fun isUnderPrivateAppDir(candidate: File, privateDirs: List<File>): Boo
 }
 
 /** Return the numeric ID only for exact external MediaStore image URIs. */
-internal fun externalImageMediaId(uriString: String): Long? = try {
-    val parsed = URI(uriString)
-    if (parsed.scheme != "content" || parsed.authority != "media") return null
-    val match = EXTERNAL_IMAGE_MEDIA_PATH.matchEntire(parsed.rawPath.orEmpty()) ?: return null
-    match.groupValues[1].toLongOrNull()?.takeIf { it > 0L }
-} catch (_: Exception) {
-    null
+internal fun externalImageMediaId(uriString: String): Long? {
+    return try {
+        val parsed = URI(uriString)
+        if (parsed.scheme != "content" || parsed.authority != "media") return null
+        val match = EXTERNAL_IMAGE_MEDIA_PATH.matchEntire(parsed.rawPath.orEmpty()) ?: return null
+        match.groupValues[1].toLongOrNull()?.takeIf { it > 0L }
+    } catch (_: Exception) {
+        null
+    }
 }
 
 internal fun mimeFromImageName(name: String): String {
@@ -133,18 +135,20 @@ internal class MediaOperations(
         return sanitizeTransferFileName(raw)
     }
 
-    fun openImageStream(uri: Uri): InputStream? = try {
-        if (uri.scheme == "file") {
-            if (!isAllowedFileUri(uri)) null else {
-                val path = uri.path ?: return null
-                val file = File(path)
-                if (!file.isFile || !file.canRead()) null else file.inputStream()
+    fun openImageStream(uri: Uri): InputStream? {
+        return try {
+            if (uri.scheme == "file") {
+                if (!isAllowedFileUri(uri)) null else {
+                    val path = uri.path ?: return null
+                    val file = File(path)
+                    if (!file.isFile || !file.canRead()) null else file.inputStream()
+                }
+            } else {
+                resolver.openInputStream(uri)
             }
-        } else {
-            resolver.openInputStream(uri)
+        } catch (_: Exception) {
+            null
         }
-    } catch (_: Exception) {
-        null
     }
 
     fun openSourceStream(source: String): InputStream? = try {
@@ -329,22 +333,24 @@ internal class MediaOperations(
         return null
     }
 
-    private fun sourceLength(source: String): Long? = try {
-        val uri = Uri.parse(source)
-        if (uri.scheme == "content") {
-            val length = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (index >= 0 && cursor.moveToFirst()) cursor.getLong(index) else -1L
-            } ?: -1L
-            length.takeIf { it >= 0L }
-        } else {
-            if (!isAllowedFileUri(uri)) return null
-            val path = if (uri.scheme == "file") uri.path ?: return null else source
-            val file = File(path)
-            if (isUnderPrivateAppDir(file, privateAppDirs())) null else file.takeIf { it.isFile }?.length()
+    private fun sourceLength(source: String): Long? {
+        return try {
+            val uri = Uri.parse(source)
+            if (uri.scheme == "content") {
+                val length = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                    val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (index >= 0 && cursor.moveToFirst()) cursor.getLong(index) else -1L
+                } ?: -1L
+                length.takeIf { it >= 0L }
+            } else {
+                if (!isAllowedFileUri(uri)) return null
+                val path = if (uri.scheme == "file") uri.path ?: return null else source
+                val file = File(path)
+                if (isUnderPrivateAppDir(file, privateAppDirs())) null else file.takeIf { it.isFile }?.length()
+            }
+        } catch (_: Exception) {
+            null
         }
-    } catch (_: Exception) {
-        null
     }
 
     private fun uniqueMediaStoreName(relativeFolder: String, requested: String): String =
