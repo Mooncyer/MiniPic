@@ -2,6 +2,14 @@
 
 MiniPic follows a lightweight release history. Detailed device and verification notes remain in [`docs/maintenance/DEVELOPMENT_STATUS.md`](docs/maintenance/DEVELOPMENT_STATUS.md).
 
+## [0.1.2] - 2026-12-26
+
+- 升级 MiniUI 至 `0.1.1`（离线包增加 `LICENSE` 与构建期 SHA-256 强制校验，跟随矩形屏满宽布局与单选框 `12dp` 内缩，并复用 `CrownDispatcher` 处理非查看器页表冠滚动）；Gradle Wrapper 固定 `distributionSha256Sum`，关闭无用的 Jetifier。
+- 文件与相册安全加固：净化外部 `content://` 文件名并阻止 API 23–28 路径遍历，拦截应用私有目录 `file://` 源，删除外部 MediaStore URI 时精确校验外部图片集合路径；保护 `Android`（含 `data`/`obb`）及顶级公共目录（`DCIM`、`Pictures`、`Download` 等）不被误删改；删除确认框提前快照目标图片并防双击。
+- 稳定性与体验修复：浅色模式系统栏改用深色图标与 API 30+ `WindowInsetsController`；修正仅浏览权限用户在拒绝写权限后的错误提示；新建相册改用后台线程与完整名称校验，并统一使用 `Environment.getExternalStorageDirectory()`；支持 `onSaveInstanceState`（切换主题后停留在设置页），并将文件复制/移动/删除迁移至进程级执行器。
+- 解码、漫画与缓存优化：从 `MainActivity.kt` 拆出 `MediaOperations`、`ImageDecoding`、`GalleryCache`、`PhotoView`、`GestureFrameLayout`、`ZoomGestureHelper`、`AppExecutors` 与 `AppIntents`；减少漫画解码流打开次数、封面应用 EXIF 方向、收紧漫画缓存并取消离屏任务、从操作页返回漫画保留页码；`AlbumAdapter` 复用 `MiniMediaCard`，`coverCache` 改为 4 MiB `LruCache`，`GalleryScanner` 限制递归深度并跳过 `Android/data` 与 `Android/obb`。
+- CI 与测试：扩展 `Android CI` 覆盖 `androidTest` 编译与无签名 R8 Release 构建，新增 `Build Signed Release APK` 工作流（通过 GitHub Actions Secrets 签名并校验 APK 与校验和）；补齐 62 项 JVM 单元测试与 37 项 Android instrumentation 测试用例。
+
 ## [0.1.1] - 2026-11-29
 
 - 普通看图时，相邻图片跟随手指进入；放大后先平移，到上下边缘再净拖超过 20 dp 才切图，距离不足则回弹。

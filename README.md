@@ -16,17 +16,17 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 | --- | --- |
 | 应用名称 | MiniPic / 图库 |
 | Application ID | `mini.pic` |
-| 版本 | `0.1.1` / `versionCode 11` |
+| 版本 | `0.1.2` / `versionCode 12` |
 | 界面语言 | 跟随 Android 系统语言，支持简体中文和英文，默认资源为英文 |
 | 主要设备 | OPPO Watch OWW211，Android 11，378 × 496 |
 | 最低系统 | Android API 23 |
 | 编译 / 目标 SDK | 35 / 35 |
-| 技术栈 | Kotlin、Android View、MiniUI 0.1.0、RecyclerView |
-| 构建工具 | Gradle Wrapper、Android Gradle Plugin 8.1.0 |
+| 技术栈 | Kotlin、Android View、MiniUI 0.1.1、RecyclerView、ExifInterface |
+| 构建工具 | Gradle Wrapper 8.13、Android Gradle Plugin 8.1.0 |
 | 支持 ABI | `armeabi-v7a`、`arm64-v8a`、Universal |
 | 许可证 | [GNU AGPL-3.0](LICENSE) |
 
-0.1.1 优化普通看图模式的手指拖动和表冠切图，并降低表冠缩放速度。历史安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
+0.1.2 升级至 MiniUI 0.1.1，加强文件操作与相册编辑安全防护，修复浅色状态栏、新建相册校验、漫画内存/页码恢复与主题切换状态保持，并拆分核心模块。历史安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
 
 ## 功能
 
@@ -96,13 +96,13 @@ cd MiniPic/android
 Windows PowerShell：
 
 ```powershell
-.\gradlew.bat testDebugUnitTest lintDebug assembleDebug
+.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
 ```
 
 macOS / Linux：
 
 ```bash
-./gradlew testDebugUnitTest lintDebug assembleDebug
+./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
 ```
 
 Debug APK 输出目录：
@@ -119,7 +119,7 @@ adb install -r app/build/outputs/apk/debug/app-universal-debug.apk
 
 首次构建前，请确保 `JAVA_HOME` 指向 JDK 17，并且 Android SDK 已正确配置。也可以通过 Android Studio 打开 `android/` 目录进行构建。
 
-推送或提交 Pull Request 后，GitHub Actions 会自动运行 JVM 测试、Android Lint 和 Debug 构建；需要实体设备的 instrumentation 测试仍按 [`CONTRIBUTING.md`](CONTRIBUTING.md) 和维护文档手动运行。
+推送或提交 Pull Request 后，GitHub Actions `Android CI` 会自动运行 Gradle Wrapper 校验、JVM 单元测试、Android Lint、Debug / `androidTest` 编译以及无签名 R8 Release 构建检查；签名 Release APK 可通过 `Build Signed Release APK` 工作流或按 [`docs/maintenance/RELEASING.md`](docs/maintenance/RELEASING.md) 本地构建。需要实体设备的 instrumentation 测试仍按 [`CONTRIBUTING.md`](CONTRIBUTING.md) 和维护文档手动运行。
 
 ## Release 构建与签名
 
@@ -189,15 +189,27 @@ MiniPic 以设备本地图片为核心，不需要账号，也没有网络服务
 ```text
 android/                         Android 工程和活跃源码
 ├── app/src/main/java/mini/pic/
-│   ├── MainActivity.kt           页面、权限、导航和文件操作协调
-│   ├── GalleryModel.kt           扫描、排序、路径和图库数据规则
-│   └── MangaView.kt              漫画连续阅读画布
-├── app/src/test/                 JVM 单元测试
-└── app/src/androidTest/           设备 instrumentation 回归测试
+│   ├── MainActivity.kt          页面调度、权限、导航、状态保存与表冠协调
+│   ├── GalleryModel.kt          扫描（深度与目录跳过）、排序、路径和数学规则
+│   ├── GalleryCache.kt          相册缓存原子读写
+│   ├── AlbumFolders.kt          相册目录编辑与系统/公共目录保护
+│   ├── PhotoVisibility.kt       图片隐藏/公开原子占位重命名
+│   ├── MediaOperations.kt       复制/移动/删除、文件名净化与 URI 校验
+│   ├── ImageDecoding.kt         元数据、EXIF、采样、区域、封面与漫画解码
+│   ├── PhotoView.kt             单图缩放平移与区域高精度叠加
+│   ├── MangaView.kt             漫画连续阅读画布
+│   ├── ZoomGestureHelper.kt     共用的双击滑动与双指缩放手势
+│   ├── GestureFrameLayout.kt    边缘手势容器
+│   ├── PhotoSwipe.kt            纵向越界翻页状态机
+│   ├── DragFrame.kt             拖动位移按帧合并
+│   ├── AppExecutors.kt          跨重建保留的文件 I/O 执行器
+│   └── AppIntents.kt            检查更新跳转 Intent
+├── app/src/test/                62 项 JVM 单元测试
+└── app/src/androidTest/         37 项设备 instrumentation 回归测试
 
-docs/                             需求、技术、维护和硬件文档
-design/                           设计源、参考图和品牌素材
-archive/                          历史 APK、快照、设备记录和测试素材
+docs/                            需求、技术、维护和硬件文档
+design/                          设计源、参考图和品牌素材
+archive/                         历史快照、设备记录和测试素材
 ```
 
 更多资料：

@@ -382,6 +382,45 @@ class GalleryModelTest {
     }
 
     @Test
+    fun scannerBreaksSymlinkLoopsAndHandlesMissingDirectories() {
+        val root = temporaryFolder.newFolder("loop-storage")
+        val album = File(root, "Pictures/Loop").apply { mkdirs() }
+        File(album, "one.png").writeBytes(byteArrayOf(1))
+        val loop = File(album, "self")
+        java.nio.file.Files.createSymbolicLink(loop.toPath(), album.toPath())
+
+        val result = GalleryScanner(root, includeHidden = false).scan()
+        assertEquals(1, result.size)
+        assertEquals(1, result[album.absolutePath]?.size)
+
+        val missing = File(root, "does-not-exist")
+        assertTrue(GalleryScanner(missing, includeHidden = false).scan().isEmpty())
+    }
+
+    @Test
+    fun naturalCompareHandlesVeryLargeNumbersAndLeadingZeros() {
+        assertTrue(
+            naturalFileNameCompare(
+                "page99999999999999999999999999999.png",
+                "page100000000000000000000000000000.png"
+            ) < 0
+        )
+        assertTrue(naturalFileNameCompare("page2.png", "page02.png") < 0)
+        assertEquals(0, naturalFileNameCompare("page02.png", "page02.png"))
+    }
+
+    @Test
+    fun bitmapSampleSizeHandlesZeroAndExtremeDimensions() {
+        assertEquals(1, bitmapSampleSize(0, 100, 100, 100))
+        assertEquals(1, bitmapSampleSize(100, -1, 100, 100))
+        assertEquals(1, bitmapSampleSize(100, 100, 0, 100))
+        val sample = bitmapSampleSize(Int.MAX_VALUE, Int.MAX_VALUE, 100, 100, 1)
+        assertTrue(sample > 0)
+        assertEquals(0, sample and (sample - 1))
+        assertEquals(1, bitmapSampleSize(100, 100, 100, 100, 0))
+    }
+
+    @Test
     fun snapshotComparisonDetectsSameCountReplacementAndMetadataChange() {
         val old = mapOf("album" to listOf(Pic("old.jpg", "album", 10, 100)))
         val replacement = mapOf("album" to listOf(Pic("new.jpg", "album", 10, 100)))

@@ -69,4 +69,15 @@ class MediaOperationsTest {
         assertFalse(cachedTimestampMatches(12_345L, 12_344L))
         assertFalse(cachedTimestampMatches(500L, 0L))
     }
+
+    @Test fun handlesControlCharsTrailingSeparatorsAndDotfileSuffixes() {
+        assertEquals("image.jpg", sanitizeTransferFileName("folder/"))
+        assertEquals("image.jpg", sanitizeTransferFileName("folder\\"))
+        assertEquals("line_name.png", sanitizeTransferFileName("line\nname.png"))
+        assertEquals("tab_name.webp", sanitizeTransferFileName("tab\tname.webp"))
+        assertEquals(42L, externalImageMediaId("content://media/external/images/media/42?includePending=1"))
+        assertNull(externalImageMediaId("content://media/external/images/media/-1"))
+        assertEquals(".photo (1).jpg", uniqueFileName(".photo.jpg") { it == ".photo.jpg" })
+        assertEquals(".jpg (1)", uniqueFileName(".jpg") { it == ".jpg" })
+    }
 }

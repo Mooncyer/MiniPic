@@ -91,6 +91,28 @@ class AlbumFoldersTest {
         assertTrue(folders.canMoveToPictures(dcimAlbum))
     }
 
+    @Test fun symlinksAndUnicodeNamesAreHandledSafely() {
+        val root = storage.root
+        val folders = AlbumFolders(root)
+        val outside = storage.newFolder("outside")
+        val sentinel = File(outside, "keep.txt").apply { writeText("keep") }
+
+        val albumLink = File(root, "link-album")
+        java.nio.file.Files.createSymbolicLink(albumLink.toPath(), outside.toPath())
+        assertEquals(AlbumEditResult.FAILED, folders.change(albumLink, null))
+        assertEquals(AlbumEditResult.FAILED, folders.change(albumLink, File(root, "moved-link")))
+        assertTrue(sentinel.isFile)
+
+        val realAlbum = File(root, "旅行 2026").apply { mkdirs() }
+        val innerLink = File(realAlbum, "external-ref")
+        java.nio.file.Files.createSymbolicLink(innerLink.toPath(), outside.toPath())
+        val hiddenUnicode = File(root, ".旅行 2026")
+        assertEquals(AlbumEditResult.DONE, folders.change(realAlbum, hiddenUnicode))
+        assertEquals(AlbumEditResult.DONE, folders.change(hiddenUnicode, null))
+        assertFalse(hiddenUnicode.exists())
+        assertTrue("External target must not be deleted through symlink", sentinel.isFile)
+    }
+
     @Test fun mediaGroupingOmitsHiddenDirectoriesWhenHiddenAlbumsAreDisabled() {
         val hidden = Pic("/storage/emulated/0/.hidden/child/image.jpg", "/storage/emulated/0/.hidden/child", 1)
         val public = Pic("/storage/emulated/0/Public/image.jpg", "/storage/emulated/0/Public", 2)
