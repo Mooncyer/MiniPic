@@ -12,7 +12,7 @@ import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.widget.OverScroller
-import mini.ui.MiniEasing
+import mini.ui.MiniMotion
 import mini.ui.MiniTokens
 import mini.ui.MiniTransitions
 import java.util.concurrent.ExecutorService
@@ -63,6 +63,7 @@ class MangaView(
     private val loadBitmap: (Pic, Int) -> Bitmap?,
     private val initialPage: Int = 0,
     private val initialPageOffsetRatio: Float = 0f,
+    private val motion: MiniMotion = MiniTokens.Dark.motion,
 ) : View(context), ViewerSurface {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val drawRect = RectF()
@@ -187,7 +188,7 @@ class MangaView(
         )
         val maxTargetOffset = if (layoutReady) max(0f, pageTops.last() - height) else Float.MAX_VALUE
         val targetOffset = targetState.contentOffset.coerceIn(0f, maxTargetOffset)
-        val duration = MiniTokens.Dark.motion.pageEnterMs.toLong()
+        val duration = motion.pageEnterMs.toLong()
         if (!MiniTransitions.isEnabled(context) || duration <= 0L) {
             zoom = 1f
             panX = 0f
@@ -201,7 +202,7 @@ class MangaView(
         var cancelled = false
         resetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             this.duration = duration
-            interpolator = MiniTransitions.interpolator(MiniEasing.Standard)
+            interpolator = MiniTransitions.interpolator(motion.standardEasing)
             addUpdateListener { animator ->
                 val fraction = animator.animatedValue as Float
                 zoom = (startZoom * (1f / startZoom).pow(fraction)).coerceIn(.5f, 4f)

@@ -22,6 +22,8 @@ import android.text.TextUtils
 import android.util.LruCache
 import android.view.*
 import android.widget.*
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -30,7 +32,6 @@ import mini.ui.CrownMode
 import mini.ui.MiniAction
 import mini.ui.MiniButtonStyle
 import mini.ui.MiniConfirmStyle
-import mini.ui.MiniDragFrame
 import mini.ui.MiniLayout
 import mini.ui.MiniStatus
 import mini.ui.MiniTokens
@@ -44,13 +45,13 @@ import kotlin.math.*
 
 private const val SIGNATURE = GALLERY_SIGNATURE
 internal const val DOUBLE_TAP_ZOOM_RATE = 0.005f
-internal const val IMAGE_SWITCH_ANIM_DURATION_MS = 150L
 private const val COVER_CACHE_MAX_BYTES = 4 * 1024 * 1024
 private const val HOME_SEL_KEY = "home_sel"
 private const val THEME_MODE_KEY = "themeMode"
 
 private const val STATE_PAGE = "state_page"
 private const val STATE_PREV_PAGE = "state_prev_page"
+private const val STATE_SELECT_ALBUMS_FROM = "state_select_albums_from"
 private const val STATE_VIEWER_FOLDER = "state_viewer_folder"
 private const val STATE_VIEWER_PATH = "state_viewer_path"
 private const val STATE_VIEWER_INDEX = "state_viewer_index"
@@ -120,8 +121,10 @@ class MainActivity : Activity() {
                 crownDispatcher.target = null
             }
             field = value
+            syncBackCallback()
         }
     private var previousPage = Page.ALBUMS
+    private var selectAlbumsFrom = Page.SETTINGS
     private var albumGrid: RecyclerView? = null
     private var albumAdapter: AlbumAdapter? = null
     private var settingsScroll: ScrollView? = null
@@ -130,6 +133,8 @@ class MainActivity : Activity() {
     private var selectScroll: ScrollView? = null
     private var viewer: PhotoView? = null
     private var mangaViewer: MangaView? = null
+    private var viewerUri: Uri? = null
+    private var viewerSupportsDetail = false
     private var viewerPics = listOf<Pic>()
     private var viewerIndex = 0
     private var rotation = 0f
@@ -168,14 +173,27 @@ class MainActivity : Activity() {
     private val bg get() = tokens.colors.background
     private var cachedAlbumsPage: View? = null
     private var cachedSettingsPage: View? = null
+    private var cachedViewerPage: View? = null
+    private var cachedActionsPage: View? = null
     private val settingsWarmup = Runnable { prewarmSettingsPage() }
     private var horizontalDragView: View? = null
     private var horizontalGestureActive = false
+    private var edgeUnderlayView: View? = null
+    private var edgeUnderlayPage: Page? = null
+    private var edgeUnderlayFromCache = false
+    private var pendingEdgeTop: View? = null
+    private var pendingEdgeUnderlay: View? = null
+    private var pendingEdgeOffset = 0f
+    private var edgeDragScheduled = false
+    private val edgeDragFrame = Runnable { applyPendingEdgeDrag() }
+    private var backCallback: OnBackInvokedCallback? = null
+    private var backCallbackRegistered = false
     private var pendingRestoreState: PendingRestore? = null
 
     private data class PendingRestore(
         val page: Page,
         val previousPage: Page,
+        val selectAlbumsFrom: Page,
         val viewerFolder: String?,
         val viewerPath: String?,
         val viewerIndex: Int,
@@ -207,15 +225,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun settingsPage(): View {
+    private fun settingsPage(activate: Boolean = true): View {
         val cached = cachedSettingsPage
         if (cached != null) {
-            page = Page.SETTINGS
+            if (activate) page = Page.SETTINGS
             MiniTransitions.cancelAndReset(cached)
-            syncCrownTarget()
+            if (activate) syncCrownTarget()
             return cached
         }
-        return buildSettingsPage().also { cachedSettingsPage = it }
+        return buildSettingsPage(activate = activate).also { cachedSettingsPage = it }
     }
 
     private fun dismissActiveDialog() {
@@ -234,6 +252,26 @@ class MainActivity : Activity() {
                 ThemeMode.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
             }
             runCatching { manager?.setApplicationNightMode(nightMode) }
+        }
+    }
+
+    private fun syncBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val callback = backCallback ?: OnBackInvokedCallback { onBackPressed() }.also { backCallback = it }
+        val shouldHandle = page != Page.ALBUMS && !(page == Page.VIEWER && isExternal)
+        if (shouldHandle && !backCallbackRegistered) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+            backCallbackRegistered = true
+        } else if (!shouldHandle && backCallbackRegistered) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+            backCallbackRegistered = false
+        }
+    }
+
+    private fun unregisterBackCallback() {
+        if (Build.VERSION.SDK_INT >= 33 && backCallbackRegistered) {
+            backCallback?.let(onBackInvokedDispatcher::unregisterOnBackInvokedCallback)
+            backCallbackRegistered = false
         }
     }
 
@@ -263,33 +301,8 @@ class MainActivity : Activity() {
                     else -> false
                 }
             }
-            onEdgeProgress = { dx ->
-                val child = stableRoot.getChildAt(0)
-                if (horizontalDragView == null) {
-                    horizontalDragView = child
-                    horizontalGestureActive = child != null
-                }
-                if (horizontalGestureActive && child != null && child.parent === stableRoot && stableRoot.getChildAt(0) === child) {
-                    horizontalDrag.schedule(child, dx)
-                }
-            }
-            onEdgeRelease = { dx, velocityX, left, cancelled ->
-                val child = horizontalDragView
-                horizontalGestureActive = false
-                horizontalDragView = null
-                horizontalDrag.flush()
-                if (child != null && child.parent === stableRoot && stableRoot.getChildAt(0) === child) {
-                    if (cancelled || !onEdgeSwipe(dx, velocityX, left)) {
-                        MiniTransitions.settle(
-                            child,
-                            horizontal = true,
-                            target = 0f,
-                            durationMs = 110L,
-                            interpolator = MiniTransitions.interpolator(tokens.motion.standardEasing),
-                        )
-                    }
-                }
-            }
+            onEdgeProgress = ::handleEdgeProgress
+            onEdgeRelease = ::handleEdgeRelease
             beforeTouchDown = ::prepareViewerForTouch
         }
         setContentView(stableRoot)
@@ -297,6 +310,7 @@ class MainActivity : Activity() {
 
         if (isExternal) {
             showExternal(intent.data!!)
+            syncBackCallback()
             return
         }
 
@@ -307,6 +321,7 @@ class MainActivity : Activity() {
             showAlbums()
             scheduleSettingsWarmup()
         }
+        syncBackCallback()
         loadCache()
         ensurePermissionAndScan()
     }
@@ -315,6 +330,7 @@ class MainActivity : Activity() {
         saveCurrentMangaProgress()
         outState.putString(STATE_PAGE, page.name)
         outState.putString(STATE_PREV_PAGE, previousPage.name)
+        outState.putString(STATE_SELECT_ALBUMS_FROM, selectAlbumsFrom.name)
         outState.putInt(STATE_VIEWER_INDEX, viewerIndex)
         val currentPic = viewerPics.getOrNull(viewerIndex)
         if (currentPic != null && !isExternal) {
@@ -335,12 +351,16 @@ class MainActivity : Activity() {
         val restoredPrev = state.getString(STATE_PREV_PAGE)?.let { name ->
             Page.values().firstOrNull { it.name == name }
         } ?: Page.ALBUMS
+        val restoredSelectFrom = state.getString(STATE_SELECT_ALBUMS_FROM)?.let { name ->
+            Page.values().firstOrNull { it.name == name }
+        }?.takeIf { it == Page.ALBUMS || it == Page.SETTINGS } ?: Page.SETTINGS
         val restoredOp = state.getString(STATE_PENDING_OP)?.let { name ->
             PhotoAction.values().firstOrNull { it.name == name }
         }
         return PendingRestore(
             page = restoredPage,
             previousPage = restoredPrev,
+            selectAlbumsFrom = restoredSelectFrom,
             viewerFolder = state.getString(STATE_VIEWER_FOLDER),
             viewerPath = state.getString(STATE_VIEWER_PATH),
             viewerIndex = state.getInt(STATE_VIEWER_INDEX, 0),
@@ -353,6 +373,7 @@ class MainActivity : Activity() {
 
     private fun applyRestoredState(restored: PendingRestore) {
         previousPage = restored.previousPage
+        selectAlbumsFrom = restored.selectAlbumsFrom
         rotation = restored.rotation
         pendingFileOp = restored.pendingFileOp
         albumActionFolder = restored.albumActionFolder
@@ -365,7 +386,7 @@ class MainActivity : Activity() {
             }
             Page.SELECT_ALBUMS -> {
                 applySystemBars(false)
-                showAlbumSelection()
+                replaceContent(buildAlbumSelectionPage())
             }
             Page.ALBUM_ACTIONS -> {
                 val folder = restored.albumActionFolder
@@ -426,6 +447,9 @@ class MainActivity : Activity() {
         pendingFileOp = null
         albumActionFolder = null
         pendingRestoreState = null
+        clearEdgeUnderlay(returnToCache = false)
+        cachedViewerPage = null
+        cachedActionsPage = null
         stableRoot.removeCallbacks(settingsWarmup)
         intent = newIntent
         if (newIntent.action == Intent.ACTION_VIEW && newIntent.data != null) {
@@ -712,6 +736,183 @@ class MainActivity : Activity() {
     //  EDGE SWIPE  (GestureFrameLayout → here)
     // ══════════════════════════════════════════════════════════════════
 
+    private fun backTargetPage(): Page? = when (page) {
+        Page.ALBUMS -> null
+        Page.VIEWER -> if (isExternal) null else previousPage
+        Page.SETTINGS -> Page.ALBUMS
+        Page.ACTIONS -> Page.VIEWER
+        Page.ALBUM_ACTIONS -> Page.ALBUMS
+        Page.PICK_ALBUM -> Page.ACTIONS
+        Page.SELECT_ALBUMS -> selectAlbumsFrom
+    }
+
+    private fun isViewerCacheValid(): Boolean =
+        cachedViewerPage != null &&
+            (mangaViewer != null || viewer?.hasImage() == true) &&
+            viewerPics.isNotEmpty() &&
+            viewerIndex in viewerPics.indices
+
+    private fun restoreCacheView(target: Page, view: View) {
+        when (target) {
+            Page.ALBUMS -> cachedAlbumsPage = view
+            Page.SETTINGS -> cachedSettingsPage = view
+            Page.VIEWER -> cachedViewerPage = view
+            Page.ACTIONS -> cachedActionsPage = view
+            else -> Unit
+        }
+    }
+
+    private fun obtainBackPreviewView(target: Page): Pair<View, Boolean>? = when (target) {
+        Page.ALBUMS -> {
+            val cached = cachedAlbumsPage
+            if (cached != null) {
+                cachedAlbumsPage = null
+                cached to true
+            } else {
+                buildAlbumsPage(activate = false) to false
+            }
+        }
+        Page.SETTINGS -> settingsPage(activate = false) to true
+        Page.VIEWER -> cachedViewerPage?.takeIf { isViewerCacheValid() }?.let {
+            cachedViewerPage = null
+            it to true
+        }
+        Page.ACTIONS -> {
+            val cached = cachedActionsPage
+            if (cached != null) {
+                cachedActionsPage = null
+                cached to true
+            } else {
+                buildActionsPage(activate = false) to false
+            }
+        }
+        else -> null
+    }
+
+    private fun restoreViewerBindings() {
+        applySystemBars(true)
+        viewer?.let { photo ->
+            photo.setPlaybackActive(activityResumed)
+            val uri = viewerUri
+            photo.onViewportChanged = if (viewerSupportsDetail && uri != null) {
+                { request -> requestDetailRegion(photo, uri, request) }
+            } else null
+            if (viewerSupportsDetail) photo.requestDetailUpdate()
+        }
+        updateViewerCounter()
+        prefetchViewerNeighbors()
+    }
+
+    private fun scheduleEdgeDrag(top: View, underlay: View?, dx: Float) {
+        pendingEdgeTop = top
+        pendingEdgeUnderlay = underlay
+        pendingEdgeOffset = dx
+        if (!edgeDragScheduled) {
+            edgeDragScheduled = true
+            stableRoot.postOnAnimation(edgeDragFrame)
+        }
+    }
+
+    private fun applyPendingEdgeDrag() {
+        edgeDragScheduled = false
+        val top = pendingEdgeTop ?: return
+        val underlay = pendingEdgeUnderlay
+        val dx = pendingEdgeOffset
+        pendingEdgeTop = null
+        pendingEdgeUnderlay = null
+        if (top.parent === stableRoot) top.translationX = dx
+        if (underlay != null && underlay.parent === stableRoot) {
+            val width = stableRoot.width.coerceAtLeast(1).toFloat()
+            underlay.translationX = -width + dx
+        }
+    }
+
+    private fun flushEdgeDrag() {
+        stableRoot.removeCallbacks(edgeDragFrame)
+        applyPendingEdgeDrag()
+    }
+
+    private fun cancelEdgeDragFrame() {
+        stableRoot.removeCallbacks(edgeDragFrame)
+        edgeDragScheduled = false
+        pendingEdgeTop = null
+        pendingEdgeUnderlay = null
+    }
+
+    private fun clearEdgeUnderlay(returnToCache: Boolean) {
+        val underlay = edgeUnderlayView
+        val target = edgeUnderlayPage
+        val fromCache = edgeUnderlayFromCache
+        edgeUnderlayView = null
+        edgeUnderlayPage = null
+        edgeUnderlayFromCache = false
+        if (underlay == null) return
+        MiniTransitions.cancelAndReset(underlay)
+        if (underlay.parent === stableRoot) stableRoot.removeView(underlay)
+        if (returnToCache && target != null && (fromCache || target == Page.ALBUMS)) {
+            restoreCacheView(target, underlay)
+        }
+    }
+
+    private fun handleEdgeProgress(dx: Float) {
+        val top = stableRoot.getChildAt(stableRoot.childCount - 1)
+        if (horizontalDragView == null) {
+            horizontalDragView = top
+            horizontalGestureActive = top != null
+            if (top != null && dx > 0f && edgeUnderlayView == null) {
+                val target = backTargetPage()
+                if (target != null) {
+                    obtainBackPreviewView(target)?.let { (underlay, fromCache) ->
+                        MiniTransitions.cancelAndReset(underlay)
+                        (underlay.parent as? ViewGroup)?.removeView(underlay)
+                        stableRoot.addView(underlay, 0, FrameLayout.LayoutParams(-1, -1))
+                        val width = stableRoot.width.coerceAtLeast(1).toFloat()
+                        underlay.translationX = -width + dx
+                        edgeUnderlayView = underlay
+                        edgeUnderlayPage = target
+                        edgeUnderlayFromCache = fromCache
+                    }
+                }
+            }
+        }
+        val activeTop = horizontalDragView
+        if (horizontalGestureActive && activeTop != null && activeTop.parent === stableRoot &&
+            stableRoot.getChildAt(stableRoot.childCount - 1) === activeTop
+        ) {
+            scheduleEdgeDrag(activeTop, edgeUnderlayView, dx)
+        }
+    }
+
+    private fun handleEdgeRelease(dx: Float, velocityX: Float, left: Boolean, cancelled: Boolean) {
+        val top = horizontalDragView
+        val underlay = edgeUnderlayView
+        horizontalGestureActive = false
+        horizontalDragView = null
+        flushEdgeDrag()
+        if (top != null && top.parent === stableRoot && stableRoot.getChildAt(stableRoot.childCount - 1) === top) {
+            if (!cancelled && onEdgeSwipe(dx, velocityX, left)) return
+            val width = stableRoot.width.coerceAtLeast(1).toFloat()
+            val duration = MiniTransitions.settleDuration(
+                remaining = top.translationX,
+                span = width,
+                fullMs = tokens.motion.pageExitMs.toLong(),
+                minMs = tokens.motion.minSettleMs.toLong(),
+            )
+            val easing = MiniTransitions.interpolator(tokens.motion.enterEasing)
+            if (underlay != null && underlay.parent === stableRoot) {
+                MiniTransitions.settle(underlay, horizontal = true, target = -width, durationMs = duration, interpolator = easing)
+                MiniTransitions.settle(top, horizontal = true, target = 0f, durationMs = duration, interpolator = easing) {
+                    if (edgeUnderlayView === underlay) clearEdgeUnderlay(returnToCache = true)
+                }
+            } else {
+                if (underlay != null) clearEdgeUnderlay(returnToCache = true)
+                MiniTransitions.settle(top, horizontal = true, target = 0f, durationMs = duration, interpolator = easing)
+            }
+        } else {
+            clearEdgeUnderlay(returnToCache = true)
+        }
+    }
+
     private fun onEdgeSwipe(dx: Float, velocityX: Float, fromLeft: Boolean): Boolean {
         if (animating) return true
         val width = stableRoot.width.coerceAtLeast(1).toFloat()
@@ -734,7 +935,7 @@ class MainActivity : Activity() {
                 onBackPressed()
             } else {
                 animating = true
-                if (page == Page.SETTINGS && animateReturnToAlbums(dx)) return true
+                if (popCurrentPage(dx)) return true
                 animateSlideOutToRight(dx) {
                     onBackPressed()
                     animating = false
@@ -743,6 +944,7 @@ class MainActivity : Activity() {
             return true
         }
 
+        clearEdgeUnderlay(returnToCache = true)
         animating = true
         when (page) {
             Page.ALBUMS -> animateSlideToSettings()
@@ -756,7 +958,6 @@ class MainActivity : Activity() {
     //  TOUCH OBSERVER  (for vertical swipes in viewer only)
     // ══════════════════════════════════════════════════════════════════
 
-    private val horizontalDrag = MiniDragFrame(horizontal = true)
     private var draggingPhoto: PhotoView? = null
     private var dragDistance = 0f
     private var dragNeighbor: DragNeighbor? = null
@@ -844,7 +1045,7 @@ class MainActivity : Activity() {
                 horizontal = false,
                 target = 0f,
                 durationMs = duration,
-                interpolator = MiniTransitions.interpolator(tokens.motion.exitEasing),
+                interpolator = MiniTransitions.interpolator(tokens.motion.enterEasing),
             ) {
                 drainViewerSteps()
             }
@@ -863,41 +1064,90 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        horizontalDrag.cancel()
+        val wasDragging = horizontalGestureActive || edgeUnderlayView != null
+        val activeTop = stableRoot.getChildAt(stableRoot.childCount - 1)
+        val dragOffset = if (wasDragging) activeTop?.translationX?.coerceAtLeast(0f) ?: 0f else 0f
+        cancelEdgeDragFrame()
         horizontalGestureActive = false
         horizontalDragView = null
-        for (index in 0 until stableRoot.childCount) stableRoot.getChildAt(index).animate().cancel()
+        if (!wasDragging) {
+            for (index in 0 until stableRoot.childCount) {
+                MiniTransitions.cancelAndReset(stableRoot.getChildAt(index))
+            }
+        }
         animating = false
-        when (page) {
-            Page.VIEWER -> leaveViewer()
-            Page.ACTIONS -> replaceContent(buildViewerPage())
-            Page.ALBUM_ACTIONS -> {
-                albumActionFolder = null
-                showAlbums()
+        val target = backTargetPage()
+        if (target == null) {
+            clearEdgeUnderlay(returnToCache = true)
+            if (page == Page.VIEWER) leaveViewer() else super.onBackPressed()
+            return
+        }
+        if (!popCurrentPage(dragOffset)) {
+            clearEdgeUnderlay(returnToCache = true)
+            when (page) {
+                Page.VIEWER -> leaveViewer()
+                Page.ACTIONS -> replaceContent(buildViewerPage())
+                Page.ALBUM_ACTIONS -> {
+                    albumActionFolder = null
+                    showAlbums()
+                }
+                Page.PICK_ALBUM -> {
+                    pendingFileOp = null
+                    replaceContent(buildActionsPage())
+                }
+                Page.SELECT_ALBUMS -> if (selectAlbumsFrom == Page.ALBUMS) restoreAlbumsPage() else replaceContent(settingsPage())
+                Page.SETTINGS -> restoreAlbumsPage()
+                else -> super.onBackPressed()
             }
-            Page.PICK_ALBUM -> {
-                pendingFileOp = null
-                replaceContent(buildActionsPage())
-            }
-            Page.SELECT_ALBUMS -> replaceContent(settingsPage())
-            Page.SETTINGS -> if (!animateReturnToAlbums(0f)) restoreAlbumsPage()
-            else -> super.onBackPressed()
         }
     }
 
     private fun leaveViewer() {
+        cachedViewerPage = null
+        cachedActionsPage = null
         if (isExternal) finish()
-        else if (previousPage == Page.ALBUMS) replaceContent(buildAlbumsPage())
+        else if (previousPage == Page.ALBUMS) restoreAlbumsPage()
         else replaceContent(settingsPage())
     }
 
     private fun showAlbums() {
+        clearEdgeUnderlay(returnToCache = false)
         cachedAlbumsPage = null
+        cachedViewerPage = null
+        cachedActionsPage = null
         page = Page.ALBUMS
         mangaViewer = null
+        viewerUri = null
+        viewerSupportsDetail = false
         applySystemBars(false)
         replaceContent(buildAlbumsPage())
         scheduleSettingsWarmup()
+    }
+
+    private fun returnToAlbums() {
+        albumActionFolder = null
+        pendingFileOp = null
+        cachedViewerPage = null
+        cachedActionsPage = null
+        mangaViewer = null
+        viewerUri = null
+        viewerSupportsDetail = false
+        if (page == Page.ALBUMS || stableRoot.childCount == 0) {
+            showAlbums()
+            return
+        }
+        popToPage(Page.ALBUMS)
+        scheduleSettingsWarmup()
+    }
+
+    private fun returnToViewer(invalidateCache: Boolean) {
+        cachedActionsPage = null
+        if (invalidateCache) cachedViewerPage = null
+        if (page == Page.VIEWER || stableRoot.childCount == 0) {
+            replaceContent(buildViewerPage())
+            return
+        }
+        popToPage(Page.VIEWER)
     }
 
     private fun restoreAlbumsPage() {
@@ -918,10 +1168,13 @@ class MainActivity : Activity() {
 
     private fun replaceContent(view: View) {
         dismissActiveDialog()
-        horizontalDrag.cancel()
+        cancelEdgeDragFrame()
         horizontalGestureActive = false
         horizontalDragView = null
-        for (index in 0 until stableRoot.childCount) stableRoot.getChildAt(index).animate().cancel()
+        clearEdgeUnderlay(returnToCache = true)
+        for (index in 0 until stableRoot.childCount) {
+            MiniTransitions.cancelAndReset(stableRoot.getChildAt(index))
+        }
         animating = false
         stableRoot.removeAllViews()
         stableRoot.addView(view, FrameLayout.LayoutParams(-1, -1))
@@ -983,7 +1236,7 @@ class MainActivity : Activity() {
     // ══════════════════════════════════════════════════════════════════
 
     private fun animateSlideToSettings() {
-        cachedAlbumsPage = stableRoot.getChildAt(0)
+        cachedAlbumsPage = stableRoot.getChildAt(stableRoot.childCount - 1)
         page = Page.SETTINGS
         applySystemBars(false)
         val newView = settingsPage()
@@ -991,39 +1244,116 @@ class MainActivity : Activity() {
     }
 
     private fun animateSlideToActions() {
+        if (page == Page.VIEWER) {
+            cachedViewerPage = stableRoot.getChildAt(stableRoot.childCount - 1)
+        }
         page = Page.ACTIONS
         applySystemBars(false)
         val newView = buildActionsPage()
         animateSlideInFromX(newView)
     }
 
+    private fun animateSlideToAlbumActions(folder: String) {
+        if (page == Page.ALBUMS) {
+            cachedAlbumsPage = stableRoot.getChildAt(stableRoot.childCount - 1)
+        }
+        applySystemBars(false)
+        val newView = buildAlbumActionsPage(folder)
+        animateSlideInFromX(newView)
+    }
+
     private fun animateSlideInFromX(newView: View) {
+        val old = stableRoot.getChildAt(stableRoot.childCount - 1)
+        if (old == null) {
+            replaceContent(newView)
+            return
+        }
+        clearEdgeUnderlay(returnToCache = true)
         animating = true
-        val old = stableRoot.getChildAt(0)
         MiniTransitions.pushHorizontal(stableRoot, old, newView, tokens) {
             animating = false
             syncCrownTarget()
         }
     }
 
-    private fun animateReturnToAlbums(dx: Float): Boolean {
-        val current = stableRoot.getChildAt(0) ?: return false
-        val cached = cachedAlbumsPage ?: return false
-        cachedAlbumsPage = null
+    private fun popCurrentPage(dragOffsetX: Float): Boolean {
+        val target = backTargetPage() ?: return false
+        return popToPage(target, dragOffsetX)
+    }
+
+    private fun popToPage(target: Page, dragOffsetX: Float = 0f): Boolean {
+        val current = stableRoot.getChildAt(stableRoot.childCount - 1) ?: return false
+        val fromPage = page
+        if (fromPage == Page.PICK_ALBUM && target != Page.PICK_ALBUM) pendingFileOp = null
+        if (fromPage == Page.ALBUM_ACTIONS && target != Page.ALBUM_ACTIONS) albumActionFolder = null
+        if (fromPage == Page.ACTIONS && target != Page.PICK_ALBUM) cachedActionsPage = null
+        if (fromPage == Page.VIEWER && target != Page.ACTIONS) {
+            cachedViewerPage = null
+            cachedActionsPage = null
+            mangaViewer = null
+            viewerUri = null
+            viewerSupportsDetail = false
+        }
+        val reusedUnderlay = edgeUnderlayPage == target && edgeUnderlayView != null
+        val reusedViewer = target == Page.VIEWER && (reusedUnderlay || isViewerCacheValid())
+        val cachedIncoming: View? = if (reusedUnderlay) {
+            val view = edgeUnderlayView!!
+            edgeUnderlayView = null
+            edgeUnderlayPage = null
+            edgeUnderlayFromCache = false
+            if (target == Page.SETTINGS) cachedSettingsPage = view
+            if (target == Page.ALBUMS) cachedAlbumsPage = null
+            view
+        } else {
+            clearEdgeUnderlay(returnToCache = true)
+            when (target) {
+                Page.ALBUMS -> cachedAlbumsPage.also { cachedAlbumsPage = null }
+                Page.SETTINGS -> cachedSettingsPage
+                Page.VIEWER -> cachedViewerPage.takeIf { isViewerCacheValid() }.also { cachedViewerPage = null }
+                Page.ACTIONS -> cachedActionsPage.also { cachedActionsPage = null }
+                else -> null
+            }?.also(MiniTransitions::cancelAndReset)
+        }
+        if (cachedIncoming === current) {
+            animating = false
+            page = target
+            syncCrownTarget()
+            return true
+        }
         animating = true
-        page = Page.ALBUMS
-        applySystemBars(false)
-        MiniTransitions.popHorizontal(stableRoot, current, cached, dragOffsetX = dx, tokens = tokens) {
+        page = target
+        val incoming = cachedIncoming ?: when (target) {
+            Page.ALBUMS -> buildAlbumsPage(activate = false)
+            Page.SETTINGS -> settingsPage(activate = false)
+            Page.VIEWER -> buildViewerPage(activate = false)
+            Page.ACTIONS -> buildActionsPage(activate = false)
+            else -> buildAlbumsPage(activate = false)
+        }
+        when (target) {
+            Page.ALBUMS -> {
+                applySystemBars(false)
+                replaceAlbumsGrid()
+            }
+            Page.SETTINGS, Page.ACTIONS -> applySystemBars(false)
+            Page.VIEWER -> if (reusedViewer) restoreViewerBindings() else applySystemBars(true)
+            else -> applySystemBars(false)
+        }
+        MiniTransitions.popHorizontal(stableRoot, current, incoming, dragOffsetX = dragOffsetX, tokens = tokens) {
             animating = false
             syncCrownTarget()
         }
-        cached.requestLayout()
-        albumGrid?.requestLayout()
+        if (target == Page.ALBUMS) {
+            incoming.requestLayout()
+            albumGrid?.requestLayout()
+        }
         return true
     }
 
     private fun animateSlideOutToRight(@Suppress("UNUSED_PARAMETER") _dx: Float, onDone: () -> Unit) {
-        val current = stableRoot.getChildAt(0) ?: return
+        val current = stableRoot.getChildAt(stableRoot.childCount - 1) ?: run {
+            onDone()
+            return
+        }
         val width = stableRoot.width.coerceAtLeast(1).toFloat()
         val duration = MiniTransitions.settleDuration(
             remaining = width - current.translationX,
@@ -1036,7 +1366,7 @@ class MainActivity : Activity() {
             horizontal = true,
             target = width,
             durationMs = duration,
-            interpolator = MiniTransitions.interpolator(tokens.motion.exitEasing),
+            interpolator = MiniTransitions.interpolator(tokens.motion.enterEasing),
             onEnd = onDone,
         )
     }
@@ -1103,7 +1433,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun newViewerPhoto() = PhotoView(this).apply { setBackgroundColor(Color.BLACK) }
+    private fun newViewerPhoto() = PhotoView(this).apply {
+        setBackgroundColor(Color.BLACK)
+        motion = tokens.motion
+    }
 
     private fun attachViewerPhoto(host: FrameLayout, photo: PhotoView) {
         host.addView(photo, FrameLayout.LayoutParams(-1, -1))
@@ -1147,7 +1480,7 @@ class MainActivity : Activity() {
                 fullMs = fullDuration,
                 minMs = tokens.motion.minSettleMs.toLong(),
             )
-            interpolator = MiniTransitions.interpolator(tokens.motion.exitEasing)
+            interpolator = MiniTransitions.interpolator(tokens.motion.enterEasing)
             addUpdateListener { positionViewerPages(oldPhoto, newPhoto, direction, it.animatedValue as Float) }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
@@ -1166,7 +1499,7 @@ class MainActivity : Activity() {
         oldPhoto.setPlaybackActive(false)
         animateViewerOffset(
             oldPhoto, newPhoto, direction, -direction * host.height.coerceAtLeast(1).toFloat(),
-            IMAGE_SWITCH_ANIM_DURATION_MS
+            tokens.motion.pageEnterMs.toLong()
         ) {
             host.removeView(oldPhoto)
             viewerTransitionDirection = 0
@@ -1431,11 +1764,13 @@ class MainActivity : Activity() {
         getString(R.string.back),
     ) { onBackPressed() }
 
-    private fun buildAlbumsPage(): View {
-        page = Page.ALBUMS
-        applySystemBars(false)
-        previousPage = Page.ALBUMS
-        // Follow MiniUI 0.1.3 full-width rectangular layout; round screens keep safe insets.
+    private fun buildAlbumsPage(activate: Boolean = true): View {
+        if (activate) {
+            page = Page.ALBUMS
+            applySystemBars(false)
+            previousPage = Page.ALBUMS
+        }
+        // Follow MiniUI full-width rectangular layout; round screens keep safe insets.
         val column = ui.page()
         val settingsButton = ui.iconButton(
             checkNotNull(getDrawable(R.drawable.ic_settings)),
@@ -1466,7 +1801,6 @@ class MainActivity : Activity() {
         }.apply {
             layoutManager = manager
             overScrollMode = View.OVER_SCROLL_NEVER
-            itemAnimator = null
             manager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int =
                     if (albumAdapter?.isEmpty == true) manager.spanCount else 1
@@ -1564,7 +1898,7 @@ class MainActivity : Activity() {
                         MiniStatus.EMPTY,
                         getString(R.string.no_home_albums),
                         action = ui.button(getString(R.string.home_albums), MiniButtonStyle.SECONDARY) {
-                            showAlbumSelection()
+                            showAlbumSelection(Page.ALBUMS)
                         },
                     )
                     else -> ui.status(MiniStatus.EMPTY, getString(R.string.no_albums))
@@ -1592,7 +1926,7 @@ class MainActivity : Activity() {
         settingsScroll = scaffold.scroll
         scaffold.body.apply {
             addView(ui.sectionHeader(getString(R.string.section_albums)))
-            addView(settingCard(getString(R.string.home_albums), getString(R.string.home_albums_summary)) { showAlbumSelection() })
+            addView(settingCard(getString(R.string.home_albums), getString(R.string.home_albums_summary)) { showAlbumSelection(Page.SETTINGS) })
             addView(settingCard(getString(R.string.new_album), getString(R.string.new_album_summary)) { ensureWriteAccess { newAlbum() } })
 
             addView(ui.sectionHeader(getString(R.string.section_interaction)))
@@ -1634,8 +1968,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildActionsPage(): View {
-        page = Page.ACTIONS
+    private fun buildActionsPage(activate: Boolean = true): View {
+        if (activate) page = Page.ACTIONS
         val actions = mutableListOf(PhotoAction.COPY, PhotoAction.MOVE)
         if (mangaViewer == null) actions += PhotoAction.ROTATE
         if (!isExternal) actions += PhotoAction.SET_COVER
@@ -1681,7 +2015,7 @@ class MainActivity : Activity() {
                 add(MiniAction(getString(R.string.album_reset_cover), MiniButtonStyle.SECONDARY) {
                     coverPrefs.edit().remove(folder).apply()
                     albumActionFolder = null
-                    showAlbums()
+                    returnToAlbums()
                 })
             }
             if (albumFolders.canMoveToPictures(source)) {
@@ -1748,7 +2082,7 @@ class MainActivity : Activity() {
                             when (page) {
                                 Page.ALBUM_ACTIONS -> if (albumActionFolder == source.path) {
                                     albumActionFolder = null
-                                    showAlbums()
+                                    returnToAlbums()
                                 }
                                 Page.ALBUMS -> replaceAlbumsGrid()
                                 Page.PICK_ALBUM -> rebuildAlbumPicker()
@@ -1964,7 +2298,7 @@ class MainActivity : Activity() {
             bar.animate()
                 .alpha(0f)
                 .setDuration(fadeMs)
-                .setInterpolator(MiniTransitions.interpolator(tokens.motion.exitEasing))
+                .setInterpolator(MiniTransitions.interpolator(tokens.motion.standardEasing))
                 .withEndAction { if (!viewerOverlayVisible) bar.visibility = View.GONE }
                 .start()
         }
@@ -1979,19 +2313,21 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildViewerPage(): View {
+    private fun buildViewerPage(activate: Boolean = true): View {
         clearViewerPrefetch()
         cancelViewerTransition()
         viewerHost = null
         viewerOverlayBar = null
         viewerCounterView = null
+        viewerUri = null
+        viewerSupportsDetail = false
         photoTouchActive = false
         queuedViewerSteps = 0
         lastPageDirection = 1
         crownPages.reset()
-        if (mangaMode && !isExternal) return buildMangaViewerPage()
+        if (mangaMode && !isExternal) return buildMangaViewerPage(activate = activate)
         mangaViewer = null
-        page = Page.VIEWER
+        if (activate) page = Page.VIEWER
         applySystemBars(true)
         val host = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         viewerHost = host
@@ -2013,6 +2349,8 @@ class MainActivity : Activity() {
 
     private fun bindViewerImage(photo: PhotoView, uri: Uri, metadata: ImageMetadata, drawable: Drawable?, rotationForLoad: Float) {
         val supportsRegionDetail = drawable !is Animatable
+        viewerUri = uri
+        viewerSupportsDetail = supportsRegionDetail
         photo.setPlaybackActive(activityResumed)
         photo.setImageSource(metadata.width, metadata.height, metadata.orientation, supportsRegionDetail)
         photo.setDrawable(drawable)
@@ -2054,8 +2392,8 @@ class MainActivity : Activity() {
         detailRequestHandler.postDelayed(task, 90L)
     }
 
-    private fun buildMangaViewerPage(): View {
-        page = Page.VIEWER
+    private fun buildMangaViewerPage(activate: Boolean = true): View {
+        if (activate) page = Page.VIEWER
         applySystemBars(true)
         val host = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         viewerHost = host
@@ -2072,6 +2410,8 @@ class MainActivity : Activity() {
         viewerPics = pages
         viewerIndex = restoredIndex
         viewer = null
+        viewerUri = null
+        viewerSupportsDetail = false
         val manga = MangaView(
             this,
             pages,
@@ -2084,6 +2424,7 @@ class MainActivity : Activity() {
             loadBitmap = { pic, targetWidth -> decoderHelper.decodeMangaBitmap(pic, targetWidth) },
             initialPage = restoredIndex,
             initialPageOffsetRatio = restoredOffsetRatio,
+            motion = tokens.motion,
         )
         mangaViewer = manga
         manga.onSingleTap = ::toggleViewerOverlay
@@ -2100,6 +2441,8 @@ class MainActivity : Activity() {
     }
 
     private fun showExternal(uri: Uri) {
+        cachedViewerPage = null
+        cachedActionsPage = null
         previousPage = Page.ALBUMS
         viewerOverlayVisible = false
         viewerPics = listOf(Pic(uri.toString(), "", 0L, 0L))
@@ -2109,12 +2452,19 @@ class MainActivity : Activity() {
     }
 
     private fun showViewer(list: List<Pic>, index: Int, from: Page) {
+        val current = stableRoot.getChildAt(stableRoot.childCount - 1)
+        if (current != null) {
+            if (from == Page.ALBUMS && page == Page.ALBUMS) cachedAlbumsPage = current
+            else if (from == Page.SETTINGS && page == Page.SETTINGS) cachedSettingsPage = current
+        }
+        cachedViewerPage = null
+        cachedActionsPage = null
         previousPage = from
         viewerOverlayVisible = false
         viewerPics = list
         viewerIndex = index
         rotation = 0f
-        replaceContent(buildViewerPage())
+        animateSlideInFromX(buildViewerPage())
     }
 
     private fun showPhotoView() {
@@ -2127,8 +2477,12 @@ class MainActivity : Activity() {
     // ══════════════════════════════════════════════════════════════════
 
     private fun showAlbumPicker() {
+        if (page == Page.ACTIONS) {
+            cachedActionsPage = stableRoot.getChildAt(stableRoot.childCount - 1)
+        }
         scan()
-        replaceContent(buildAlbumPickerPage())
+        applySystemBars(false)
+        animateSlideInFromX(buildAlbumPickerPage())
     }
 
     private fun rebuildAlbumPicker() {
@@ -2200,21 +2554,21 @@ class MainActivity : Activity() {
                     FileOpResult.COPIED -> {
                         toast(getString(R.string.copied_to_album, albumLabel))
                         scan()
-                        showPhotoView()
+                        returnToViewer(invalidateCache = true)
                     }
                     FileOpResult.MOVED -> {
                         toast(getString(R.string.moved_to_album, albumLabel))
-                        if (isExternal) finish() else { scan(); showAlbums() }
+                        if (isExternal) finish() else { scan(); returnToAlbums() }
                     }
                     FileOpResult.SOURCE_DELETE_FAILED -> {
                         toast(getString(R.string.move_source_delete_failed))
                         scan()
-                        showPhotoView()
+                        returnToViewer(invalidateCache = true)
                     }
                     FileOpResult.FAILED -> {
                         val message = if (op == PhotoAction.COPY) R.string.copy_failed else R.string.move_failed
                         toast(getString(message, errorDetails ?: getString(R.string.unknown_error)))
-                        showPhotoView()
+                        returnToViewer(invalidateCache = false)
                     }
                 }
             }
@@ -2239,8 +2593,15 @@ class MainActivity : Activity() {
         } catch (_: Exception) { albums.keys }
     }
 
-    private fun showAlbumSelection() {
-        replaceContent(buildAlbumSelectionPage())
+    private fun showAlbumSelection(from: Page = page) {
+        selectAlbumsFrom = if (from == Page.ALBUMS) Page.ALBUMS else Page.SETTINGS
+        val current = stableRoot.getChildAt(stableRoot.childCount - 1)
+        if (current != null) {
+            if (selectAlbumsFrom == Page.ALBUMS) cachedAlbumsPage = current
+            else cachedSettingsPage = current
+        }
+        applySystemBars(false)
+        animateSlideInFromX(buildAlbumSelectionPage())
     }
 
     private fun buildAlbumSelectionPage(): View {
@@ -2283,7 +2644,7 @@ class MainActivity : Activity() {
     private fun runAction(action: PhotoAction) {
         if (photoVisibilityInProgress) return
         when (action) {
-            PhotoAction.ROTATE -> { rotation = (rotation + 90f) % 360f; showPhotoView() }
+            PhotoAction.ROTATE -> { rotation = (rotation + 90f) % 360f; returnToViewer(invalidateCache = true) }
             PhotoAction.DELETE -> ensureWriteAccess { confirmDelete() }
             PhotoAction.COPY, PhotoAction.MOVE -> {
                 pendingFileOp = action
@@ -2405,8 +2766,8 @@ class MainActivity : Activity() {
         if (!visible && selected) rotation = 0f
         if (page == Page.VIEWER || page == Page.ACTIONS) {
             when {
-                mangaViewer != null || nextIndex == null -> showAlbums()
-                returnFromActions -> showPhotoView()
+                mangaViewer != null || nextIndex == null -> returnToAlbums()
+                returnFromActions -> returnToViewer(invalidateCache = true)
                 page == Page.VIEWER && selected -> replaceContent(buildViewerPage())
                 page == Page.ACTIONS && selected -> replaceContent(buildActionsPage())
             }
@@ -2428,7 +2789,7 @@ class MainActivity : Activity() {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (ok) {
                         toast(getString(R.string.photo_deleted))
-                        if (isExternal) finish() else { scan(); showAlbums() }
+                        if (isExternal) finish() else { scan(); returnToAlbums() }
                     } else toast(getString(R.string.photo_delete_failed))
                 }
             }
@@ -2509,7 +2870,7 @@ class MainActivity : Activity() {
         }
         val longPress = View.OnLongClickListener {
             if (page != Page.ALBUMS || animating || albumEditInProgress) return@OnLongClickListener true
-            replaceContent(buildAlbumActionsPage(folder))
+            animateSlideToAlbumActions(folder)
             true
         }
         card.bind(title, ColorDrawable(tokens.colors.outline), open)
@@ -2554,82 +2915,22 @@ class MainActivity : Activity() {
         crownDispatcher.pixelsPerUnit = currentCrownPixelsPerUnit()
     }
 
-    private fun themePillBackground(selected: Boolean): RippleDrawable {
-        val c = tokens.colors
-        val radius = dp(tokens.dimensions.radius).toFloat()
-        val stroke = dp(2).coerceAtLeast(1)
-        val focusState = ColorStateList(
-            arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf(android.R.attr.state_focused), intArrayOf()),
-            intArrayOf(Color.TRANSPARENT, if (selected) c.onAccent else c.focus, Color.TRANSPARENT),
-        )
-        val content = GradientDrawable().apply {
-            cornerRadius = radius
-            setColor(if (selected) c.accent else c.surface)
-            setStroke(stroke, focusState)
-        }
-        val mask = GradientDrawable().apply {
-            cornerRadius = radius
-            setColor(Color.WHITE)
-        }
-        val rippleColor = if (selected) c.pressOverlay else c.neutralRipple
-        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
-    }
-
     private fun themeCard(): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
-            dividerDrawable = GradientDrawable().apply {
-                setSize(dp(tokens.dimensions.spaceXs), 0)
-                setColor(Color.TRANSPARENT)
-            }
-        }
         val modes = listOf(ThemeMode.DARK, ThemeMode.LIGHT, ThemeMode.SYSTEM)
-        val buttons = mutableListOf<TextView>()
-        fun syncSelection(selectedMode: ThemeMode) {
-            modes.forEachIndexed { index, mode ->
-                val selected = mode == selectedMode
-                buttons[index].apply {
-                    isSelected = selected
-                    background = themePillBackground(selected)
-                    setTextColor(if (selected) tokens.colors.onAccent else tokens.colors.onSurface)
-                }
+        val currentIndex = modes.indexOf(themeMode).coerceAtLeast(0)
+        return ui.radioGroup(
+            options = modes.map { getString(it.labelRes) },
+            selectedIndex = currentIndex,
+        ) { index ->
+            val mode = modes.getOrNull(index) ?: return@radioGroup
+            if (themeMode == mode) return@radioGroup
+            val wasDark = dark
+            prefs.edit().putString(THEME_MODE_KEY, mode.prefValue).apply()
+            syncApplicationNightMode(mode)
+            if (wasDark != dark) {
+                recreate()
             }
         }
-        modes.forEach { mode ->
-            val pill = TextView(this).apply {
-                text = getString(mode.labelRes)
-                textSize = tokens.dimensions.captionSp.toFloat()
-                setTypeface(typeface, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                minimumHeight = dp(tokens.dimensions.touchMin)
-                isFocusable = true
-                isClickable = true
-                val hPad = dp(tokens.dimensions.spaceXs)
-                val vPad = dp(tokens.dimensions.spaceSm)
-                setPaddingRelative(hPad, vPad, hPad, vPad)
-                setOnClickListener {
-                    val previousMode = themeMode
-                    if (previousMode == mode) return@setOnClickListener
-                    val wasDark = dark
-                    prefs.edit().putString(THEME_MODE_KEY, mode.prefValue).apply()
-                    syncApplicationNightMode(mode)
-                    val nextDark = dark
-                    if (wasDark != nextDark) {
-                        recreate()
-                    } else {
-                        syncSelection(mode)
-                    }
-                }
-            }
-            buttons += pill
-            row.addView(pill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        syncSelection(themeMode)
-        return row
     }
 
     private fun showMiniDialog(
@@ -2723,9 +3024,14 @@ class MainActivity : Activity() {
         clearViewerPrefetch()
         viewerPrefetchIo.shutdownNow()
         stableRoot.removeCallbacks(settingsWarmup)
+        cancelEdgeDragFrame()
+        clearEdgeUnderlay(returnToCache = false)
+        unregisterBackCallback()
         crownDispatcher.target = null
         cachedSettingsPage = null
         cachedAlbumsPage = null
+        cachedViewerPage = null
+        cachedActionsPage = null
         crownPages.reset()
         viewer?.setPlaybackActive(false)
         io.shutdownNow()

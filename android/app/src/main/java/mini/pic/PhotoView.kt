@@ -17,7 +17,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.widget.OverScroller
 import androidx.exifinterface.media.ExifInterface
-import mini.ui.MiniEasing
+import mini.ui.MiniMotion
 import mini.ui.MiniTokens
 import mini.ui.MiniTransitions
 import kotlin.math.abs
@@ -67,6 +67,7 @@ class PhotoView(context: Context) : View(context) {
     var onPageRelease: ((Int) -> Unit)? = null
     var onPhotoTouch: ((Boolean) -> Unit)? = null
     var onSingleTap: (() -> Unit)? = null
+    var motion: MiniMotion = MiniTokens.Dark.motion
     var pageEntryBias = 0f
         set(value) {
             if (field == value) return
@@ -217,7 +218,7 @@ class PhotoView(context: Context) : View(context) {
         val startScale = userScale
         val startTx = tx
         val startTy = ty
-        val duration = MiniTokens.Dark.motion.pageEnterMs.toLong()
+        val duration = motion.pageEnterMs.toLong()
         if (!MiniTransitions.isEnabled(context) || duration <= 0L) {
             userScale = 1f
             tx = 0f
@@ -230,7 +231,7 @@ class PhotoView(context: Context) : View(context) {
         var cancelled = false
         resetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             this.duration = duration
-            interpolator = MiniTransitions.interpolator(MiniEasing.Standard)
+            interpolator = MiniTransitions.interpolator(motion.standardEasing)
             addUpdateListener { animator ->
                 val fraction = animator.animatedValue as Float
                 userScale = (startScale * (1f / startScale).pow(fraction)).coerceIn(.1f, 20f)

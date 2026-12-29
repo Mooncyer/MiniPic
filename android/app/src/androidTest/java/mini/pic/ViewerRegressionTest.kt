@@ -70,6 +70,7 @@ class ViewerRegressionTest {
         await { field("pendingViewerIndex") == null && photo().hasImage() }
         main { activity.intent = Intent(Intent.ACTION_MAIN); show(pics, 0) }
         awaitImage(0, pics)
+        await { field("animating") == false }
     }
 
     @After fun tearDown() {
@@ -652,7 +653,7 @@ class ViewerRegressionTest {
             send(MotionEvent.ACTION_DOWN, 3f)
             send(MotionEvent.ACTION_MOVE, width * .55f)
         }
-        await { root.getChildAt(0).translationX > 1f }
+        await { root.childCount == 2 && root.getChildAt(root.childCount - 1).translationX > 1f && root.getChildAt(0).translationX < 0f }
         main { activity.onBackPressed() }
         val albumPage = main {
             assertEquals(Page.ALBUMS, field("page"))
@@ -666,6 +667,95 @@ class ViewerRegressionTest {
         }
         await { field("animating") == false && root.getChildAt(0).translationX == 0f }
     }
+
+    @Test fun albumSelectionReturnsToOriginPage() {
+        val showSel = MainActivity::class.java.getDeclaredMethod("showAlbumSelection", Page::class.java)
+            .apply { isAccessible = true }
+        main { invoke("showAlbums") }
+        main { showSel.invoke(activity, Page.ALBUMS) }
+        await { field("page") == Page.SELECT_ALBUMS && field("animating") == false }
+        main { activity.onBackPressed() }
+        await { field("page") == Page.ALBUMS && field("animating") == false }
+
+        main { invoke("animateSlideToSettings") }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        main { showSel.invoke(activity, Page.SETTINGS) }
+        await { field("page") == Page.SELECT_ALBUMS && field("animating") == false }
+        main { activity.onBackPressed() }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+    }
+
+    @Test fun actionsBackReusesViewerPhotoViewAndZoom() {
+        val original = main { photo() }
+        val scaleField = PhotoView::class.java.getDeclaredField("userScale").apply { isAccessible = true }
+        main { scaleField.setFloat(original, 2f) }
+        main { invoke("animateSlideToActions") }
+        await { field("page") == Page.ACTIONS && field("animating") == false }
+        main { activity.onBackPressed() }
+        await { field("page") == Page.VIEWER && field("animating") == false }
+        main {
+            assertSame(original, photo())
+            assertEquals(2f, scaleField.getFloat(photo()), 0.001f)
+        }
+    }
+
+    @Test fun settingsBackAnimatesWhenAlbumsCacheIsMissing() {
+        val cachedAlbumsField = MainActivity::class.java.getDeclaredField("cachedAlbumsPage")
+            .apply { isAccessible = true }
+        main { invoke("showAlbums") }
+        main { invoke("animateSlideToSettings") }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        main {
+            cachedAlbumsField.set(activity, null)
+            activity.onBackPressed()
+            assertEquals(Page.ALBUMS, field("page"))
+            assertTrue(field("animating") as Boolean)
+        }
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        await { field("animating") == false && root.childCount == 1 && root.getChildAt(0).translationX == 0f }
+    }
+
+    @Test fun cancelledEdgeBackRemovesUnderlayAndRestoresCache() {
+        main { invoke("showAlbums") }
+        main { invoke("animateSlideToSettings") }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        val height = main { root.height.toFloat() }
+        val down = SystemClock.uptimeMillis()
+        fun send(action: Int, x: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, height * .5f, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { root.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        main {
+            send(MotionEvent.ACTION_DOWN, 3f)
+            send(MotionEvent.ACTION_MOVE, dp(24f))
+        }
+        await { root.childCount == 2 && field("edgeUnderlayView") != null }
+        main { send(MotionEvent.ACTION_UP, dp(24f)) }
+        await {
+            field("page") == Page.SETTINGS &&
+                field("edgeUnderlayView") == null &&
+                root.childCount == 1 &&
+                root.getChildAt(0).translationX == 0f &&
+                field("cachedAlbumsPage") != null
+        }
+    }
+
+    @Test fun slideOutToRightCallsDoneWhenRootIsEmpty() {
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        val method = MainActivity::class.java.getDeclaredMethod(
+            "animateSlideOutToRight", Float::class.javaPrimitiveType, Function0::class.java
+        ).apply { isAccessible = true }
+        var called = false
+        main {
+            root.removeAllViews()
+            method.invoke(activity, 0f, { called = true })
+        }
+        assertTrue(called)
+    }
+
+    private fun dp(value: Float): Float = value * activity.resources.displayMetrics.density
 
     @Test fun homeAlbumSwitchPersistsAndFilteredEmptyStateSpansGrid() {
         main {
