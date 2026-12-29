@@ -3,6 +3,7 @@ package mini.pic
 import android.view.View
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import mini.ui.MiniDragFrame
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -13,13 +14,13 @@ class DragFrameTest {
         val ins = InstrumentationRegistry.getInstrumentation()
         ins.runOnMainSync {
             val view = View(ins.targetContext)
-            val horizontal = DragFrame(horizontal = true)
+            val horizontal = MiniDragFrame(horizontal = true)
             horizontal.schedule(view, 12f)
             horizontal.schedule(view, 48f)
             horizontal.flush()
             assertEquals(48f, view.translationX, 0f)
 
-            val vertical = DragFrame(horizontal = false)
+            val vertical = MiniDragFrame(horizontal = false)
             vertical.schedule(view, -30f)
             vertical.cancel()
             vertical.flush()

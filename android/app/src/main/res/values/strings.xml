@@ -70,6 +70,16 @@
     <string name="appearance">Appearance</string>
     <string name="theme_dark">Dark</string>
     <string name="theme_light">Light</string>
+    <string name="theme_system">System</string>
+    <string name="back">Back</string>
+    <string name="more_actions">More actions</string>
+    <string name="page_counter" translatable="false">%1$d / %2$d</string>
+    <string name="section_albums">Albums</string>
+    <string name="section_interaction">Reading &amp; controls</string>
+    <string name="section_tools">Tools</string>
+    <string name="scan_hidden_files_summary">Include hidden files and .nomedia folders</string>
+    <string name="no_home_albums">No albums shown on Home</string>
+    <string name="grant_access">Grant access</string>
     <string name="album_name">Album name</string>
     <string name="create">Create</string>
     <string name="invalid_album_name">Invalid album name</string>

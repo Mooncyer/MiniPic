@@ -1,6 +1,5 @@
 plugins {
     id 'com.android.application'
-    id 'org.jetbrains.kotlin.android'
 }
 
 def signingProperties = new Properties()
@@ -26,14 +25,14 @@ if (isReleasePackagingTask && !hasReleaseSigning && !allowUnsignedRelease) {
 
 android {
     namespace 'mini.pic'
-    compileSdk 35
+    compileSdk 36
     defaultConfig {
         applicationId 'mini.pic'
         manifestPlaceholders = [installedAppLabel: '@string/app_name']
         minSdk 23
         targetSdk 35
-        versionCode 12
-        versionName '0.1.2'
+        versionCode 13
+        versionName '0.2.0-Beta'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     signingConfigs {
@@ -66,16 +65,20 @@ android {
         }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
-    kotlinOptions { jvmTarget = '17' }
     splits { abi { enable true; reset(); include 'armeabi-v7a','arm64-v8a'; universalApk true } }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
 dependencies {
-    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.20'
-    implementation 'mini.ui:miniui-view:0.1.1'
-    implementation 'androidx.recyclerview:recyclerview:1.3.2'
-    implementation 'androidx.exifinterface:exifinterface:1.3.7'
+    implementation 'mini.ui:miniui-view:0.1.3'
+    implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation 'androidx.exifinterface:exifinterface:1.4.2'
     testImplementation 'junit:junit:4.13.2'
-    androidTestImplementation 'androidx.test:runner:1.6.2'
-    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
 }

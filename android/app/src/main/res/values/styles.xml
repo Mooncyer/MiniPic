@@ -1,16 +1,21 @@
 <resources>
-    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <style name="BaseAppThemeDark" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowActionModeOverlay">true</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">#000000</item>
         <item name="android:navigationBarColor">#000000</item>
         <item name="android:statusBarColor">#000000</item>
     </style>
-    <style name="AppThemeLight" parent="@android:style/Theme.Material.Light.NoActionBar">
+    <style name="BaseAppThemeLight" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowActionModeOverlay">true</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">#F5F7FA</item>
         <item name="android:navigationBarColor">#F5F7FA</item>
         <item name="android:statusBarColor">#F5F7FA</item>
     </style>
+    <style name="AppTheme" parent="BaseAppThemeLight" />
+    <style name="AppThemeDark" parent="BaseAppThemeDark" />
+    <style name="AppThemeLight" parent="BaseAppThemeLight" />
 </resources>

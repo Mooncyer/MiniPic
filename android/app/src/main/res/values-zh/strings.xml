@@ -69,6 +69,15 @@
     <string name="appearance">外观</string>
     <string name="theme_dark">深色</string>
     <string name="theme_light">浅色</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="back">返回</string>
+    <string name="more_actions">更多操作</string>
+    <string name="section_albums">相册</string>
+    <string name="section_interaction">交互与阅读</string>
+    <string name="section_tools">工具</string>
+    <string name="scan_hidden_files_summary">包含隐藏文件与 .nomedia 目录</string>
+    <string name="no_home_albums">未选择展示在主页的相册</string>
+    <string name="grant_access">授予权限</string>
     <string name="album_name">相册名称</string>
     <string name="create">创建</string>
     <string name="invalid_album_name">名称无效</string>

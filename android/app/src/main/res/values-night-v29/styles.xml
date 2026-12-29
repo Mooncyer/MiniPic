@@ -1,0 +1,5 @@
+<resources>
+    <style name="AppTheme" parent="BaseAppThemeDark">
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

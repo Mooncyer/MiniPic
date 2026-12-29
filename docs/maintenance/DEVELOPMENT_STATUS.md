@@ -1,6 +1,6 @@
 # MiniPic 开发状态
 
-当前版本为 **0.1.2（versionCode 12）**，升级至 MiniUI 0.1.1，完成 P0/P1/P2 安全、稳定性、解码性能与模块化改进，并补齐 P3 测试与维护文档。
+当前版本为 **0.2.0-Beta（versionCode 13）**，升级至 MiniUI 0.1.3 与 AGP 9.5.3 / Gradle 9.9.4 / Kotlin 2.5.0 / compileSdk 36，完成深色模式系统适配与图示选择器、滑动惯性/冷邻图跟手优化、全屏左滑与 UX 修复、主页设置入口、看图浮层工具栏、缩放双击复位、`.nomedia` 过滤与漫画断点续读。
 工程目录：仓库中的 `android/`。
 
 ## 项目定位
@@ -9,13 +9,24 @@ MiniPic 是面向 Android 手表、优先适配 OPPO Watch OWW211 的原生图�
 
 ## 当前技术基线
 
-- Kotlin 原生 Android View，单 Activity；使用 MiniUI 0.1.1 构建普通页面与对话框，非查看器页复用 `CrownDispatcher`。
-- Kotlin 1.9.20、Java 17、AGP 8.1.0、Gradle 8.13（固定 `distributionSha256Sum`，关闭 Jetifier）。
-- compileSdk 35、targetSdk 35、minSdk 23；RecyclerView 1.3.2、ExifInterface 1.3.7。
+- Kotlin 原生 Android View，单 Activity；使用 MiniUI 0.1.3（含 `MiniDragFrame`、`MiniTransitions`、`ui.dialog`、`ui.textField`、`ui.scrollPage`、`ui.actionPage`、`ui.itemRow`、`ui.sectionHeader`）构建页面与对话框，非查看器页复用 `CrownDispatcher`。
+- Kotlin 2.5.0（AGP 内置）、Java 17、AGP 9.5.3、Gradle 9.9.4（固定 `distributionSha256Sum`）。
+- compileSdk 36、targetSdk 35、minSdk 23；RecyclerView 1.4.0、ExifInterface 1.4.2、AndroidX Test runner 1.7.0 / ext:junit 1.3.0。
 - 支持 armeabi-v7a、arm64-v8a 和 Universal APK。
-- 源码入口 `android/app/src/main/java/mini/pic/MainActivity.kt`；已拆分出 `MediaOperations.kt`、`ImageDecoding.kt`、`GalleryCache.kt`、`PhotoView.kt`、`GestureFrameLayout.kt`、`ZoomGestureHelper.kt`、`AppExecutors.kt`、`AppIntents.kt`。
+- 源码入口 `android/app/src/main/java/mini/pic/MainActivity.kt`；已拆分出 `MediaOperations.kt`、`ImageDecoding.kt`、`GalleryCache.kt`、`PhotoView.kt`、`MangaView.kt`、`MangaProgress.kt`、`GestureFrameLayout.kt`、`ZoomGestureHelper.kt`、`AppExecutors.kt`、`AppIntents.kt`（原 `DragFrame.kt` 已由 MiniUI `MiniDragFrame` 替代）。
 
 ## 版本记录
+
+### 0.2.0-Beta
+
+- **MiniUI 与工具链升级**：离线包升级至 `MiniUI 0.1.3`（SHA-256 校验）；升级 AGP `9.5.3`（内置 Kotlin `2.5.0`）、Gradle `9.9.4`、`compileSdk 36`、RecyclerView `1.4.0`、ExifInterface `1.4.2` 及 CI SDK 36 / Actions 最新版本；迁移至 `MiniDragFrame`、`MiniTransitions`、`ui.dialog()`、`ui.textField()`、`ui.scrollPage()`、`ui.actionPage()`、`ui.itemRow()` 与 `ui.sectionHeader()`。
+- **深色模式系统适配**：外观模式重写为 `ThemeMode`（`DARK` / `LIGHT` / `SYSTEM`，默认深色），设置页更换为横向三段图示圆角胶囊按钮；拆分 Day/Night `AppTheme` 资源对并在 API 29+ 声明 `android:forceDarkAllowed="false"`，API 31+ 同步 `UiModeManager.setApplicationNightMode()`。
+- **滑动手感与手势优化**：`displayPhotoDrag()` 在邻图未就绪时保持当前图 1:1 跟手并在首末页增加柔和橡皮筋阻尼，`bounceViewerDrag()` 支持无邻图回弹；`PhotoSwipe` 与 `GestureFrameLayout` 新增 `VelocityTracker` 速度轻甩与反向取消判定及斜向防误触；`PhotoView` 新增 `OverScroller` 惯性平移（fling）及停稳后清晰度加载；非冲突场景下从右向左滑改为全屏可触发（看图/漫画页受 `isAtRightEdge()` 门控），并保护 `SeekBar` 与缩放手势不被抢占。
+- **设置入口与 UX 改进**：主页右上角新增 `ic_settings` 设置按钮，并将退出点击限定在标题文字本身；子页面补齐 `ic_back` 返回按钮与上下文标题；操作页将危险「删除」按钮后置至底部；权限拒绝态与主页筛选空态增加引导按钮；设置页按分组展示并补充 `.nomedia` 说明；新增无描边输入校验弹窗（原位 `input.error` 提示）；看图/漫画页新增单击切换的极简顶部浮层工具栏（返回、页码与更多操作）。
+- **缩放双击复位**：`ZoomGestureHelper` 通过 `touchSlop` 区分纯双击与双击上下滑动缩放，`PhotoView` 与 `MangaView` 均支持纯双击平滑对数插值复位至 `1f` 并居中归零偏移。
+- **`.nomedia` 过滤**：`GalleryScanner` 递归扫描与 `GalleryCache` 加载在关闭「扫描隐藏文件」时跳过含 `.nomedia` 文件的目录及子树（大小写不敏感，不影响同名目录），开启时照常扫描。
+- **漫画断点续读**：新增 `MangaProgress.kt` 按相册持久化 `(pagePath, pageIndex, pageOffsetRatio)`，翻页、滚动停止、暂停、退出与重建时保存，打开时自动恢复，并在相册重命名/移动/删除与单图隐藏/公开时同步迁移或清理。
+- **CI 与测试**：`build-release-apk.yml` 支持 `*-beta` / `*-Beta` 自动签名构建；新增 `MangaProgressTest` 与 `.nomedia`、速度/边缘滑动、冷邻图跟手、双击复位、设置入口与浮层测试。
 
 ### 0.1.2
 

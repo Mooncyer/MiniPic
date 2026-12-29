@@ -12,7 +12,10 @@ internal fun cachedTimestampMatches(fileModified: Long, cachedModified: Long): B
     fileModified == cachedModified ||
         (cachedModified > 0L && cachedModified % 1000L == 0L && abs(fileModified - cachedModified) < 1000L)
 
-internal class GalleryCache(private val directory: File) {
+internal class GalleryCache(
+    private val directory: File,
+    private val storageRoot: File? = null,
+) {
     fun save(snapshot: Map<String, List<Pic>>) {
         var temp: File? = null
         try {
@@ -53,13 +56,16 @@ internal class GalleryCache(private val directory: File) {
     fun load(includeHidden: Boolean): LinkedHashMap<String, MutableList<Pic>> {
         val target = File(directory, ALBUM_CACHE_FILE)
         if (!target.isFile) return linkedMapOf()
+        val nomediaMemo = if (includeHidden) null else hashMapOf<String, Boolean>()
         return try {
             val json = JSONArray(target.readText(Charsets.UTF_8))
             linkedMapOf<String, MutableList<Pic>>().apply {
                 for (i in 0 until json.length()) {
                     val album = json.getJSONObject(i)
                     val folder = album.getString("folder")
-                    if (!includeHidden && hasHiddenPathComponent(folder)) continue
+                    if (!includeHidden &&
+                        (hasHiddenPathComponent(folder) || hasNomediaInAncestors(File(folder), storageRoot, nomediaMemo))
+                    ) continue
                     val photos = mutableListOf<Pic>()
                     val pics = album.getJSONArray("photos")
                     for (j in 0 until pics.length()) {

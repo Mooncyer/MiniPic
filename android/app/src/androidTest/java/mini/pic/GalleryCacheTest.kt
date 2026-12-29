@@ -13,17 +13,21 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class GalleryCacheTest {
     @Test fun roundTripsFiltersHiddenAndRecoversFromCorruptJson() = withCacheDir { cacheDir, storageDir ->
-        val cache = GalleryCache(cacheDir)
+        val cache = GalleryCache(cacheDir, storageDir)
         assertTrue(cache.load(includeHidden = true).isEmpty())
 
         val publicAlbum = File(storageDir, "Public").apply { mkdirs() }
         val hiddenAlbum = File(storageDir, ".Private").apply { mkdirs() }
+        val nomediaAlbum = File(storageDir, "NoMedia").apply { mkdirs() }
+        val nomediaChild = File(nomediaAlbum, "Child").apply { mkdirs() }
+        File(nomediaAlbum, ".nomedia").writeBytes(byteArrayOf())
         val emptyAlbum = File(storageDir, "Empty").apply { mkdirs() }
         File(emptyAlbum, GALLERY_SIGNATURE).writeBytes(byteArrayOf(1))
 
         val visiblePhoto = File(publicAlbum, "a.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
         val hiddenPhoto = File(publicAlbum, ".secret.jpg").apply { writeBytes(byteArrayOf(4, 5)) }
         val privatePhoto = File(hiddenAlbum, "p.png").apply { writeBytes(byteArrayOf(6, 7, 8)) }
+        val nomediaPhoto = File(nomediaChild, "n.jpg").apply { writeBytes(byteArrayOf(9, 10)) }
         val mediaStoreTimestamp = (visiblePhoto.lastModified() / 1000L) * 1000L
 
         val snapshot = linkedMapOf(
@@ -34,6 +38,9 @@ class GalleryCacheTest {
             ),
             hiddenAlbum.absolutePath to listOf(
                 Pic(privatePhoto.absolutePath, hiddenAlbum.absolutePath, privatePhoto.lastModified(), privatePhoto.length()),
+            ),
+            nomediaChild.absolutePath to listOf(
+                Pic(nomediaPhoto.absolutePath, nomediaChild.absolutePath, nomediaPhoto.lastModified(), nomediaPhoto.length()),
             ),
             emptyAlbum.absolutePath to emptyList(),
         )
@@ -46,6 +53,7 @@ class GalleryCacheTest {
 
         val withHidden = cache.load(includeHidden = true)
         assertTrue(withHidden.containsKey(hiddenAlbum.absolutePath))
+        assertTrue(withHidden.containsKey(nomediaChild.absolutePath))
         assertEquals(2, withHidden[publicAlbum.absolutePath]?.size)
 
         // Size mismatch invalidates the cached photo entry.

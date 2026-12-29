@@ -928,6 +928,77 @@ class ViewerRegressionTest {
         await { activity.isFinishing || activity.isDestroyed }
     }
 
+    @Test fun homeSettingsButtonOpensSettingsWithoutExiting() {
+        main { invoke("showAlbums") }
+        val settingsButton = findView(main { field("stableRoot") as View }) {
+            it.contentDescription == activity.getString(R.string.settings)
+        }
+        assertNotNull(settingsButton)
+        main { assertTrue(settingsButton!!.performClick()) }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        assertFalse(activity.isFinishing)
+    }
+
+    @Test fun coldNeighborStillFollowsFingerWhenPreviewMissing() {
+        val blocker = java.util.concurrent.CountDownLatch(1)
+        val prefetchPool = main { field("viewerPrefetchIo") as java.util.concurrent.ExecutorService }
+        main {
+            invoke("clearViewerPrefetch")
+            prefetchPool.submit { blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        }
+        try {
+            val h = main { photo().height.toFloat() }
+            val now = SystemClock.uptimeMillis()
+            main {
+                touch(MotionEvent.ACTION_DOWN, now, h * .65f)
+                touch(MotionEvent.ACTION_MOVE, now, h * .25f)
+                assertTrue(photo().translationY < -1f)
+                touch(MotionEvent.ACTION_CANCEL, now, h * .25f)
+            }
+            await { photo().translationY == 0f }
+        } finally {
+            blocker.countDown()
+        }
+    }
+
+    @Test fun doubleTapResetsZoomedPhotoAndRespectsRightEdgeGate() {
+        main { configurePhotoForZoom() }
+        val x = main { photo().width * .5f }
+        val y = main { photo().height * .5f }
+        main {
+            photo().zoomBy(kotlin.math.ln(2.5f) / .055f)
+            assertTrue(photoFieldFloat("userScale") > 2f)
+            assertFalse(photo().isAtRightEdge())
+        }
+        val firstDown = SystemClock.uptimeMillis()
+        val secondDown = firstDown + 100
+        main {
+            sendPhotoTouch(MotionEvent.ACTION_DOWN, firstDown, firstDown, x, y)
+            sendPhotoTouch(MotionEvent.ACTION_UP, firstDown, firstDown + 40, x, y)
+            sendPhotoTouch(MotionEvent.ACTION_DOWN, secondDown, secondDown, x, y)
+            sendPhotoTouch(MotionEvent.ACTION_UP, secondDown, secondDown + 40, x, y)
+        }
+        await { kotlin.math.abs(photoFieldFloat("userScale") - 1f) < 0.02f }
+        main {
+            assertEquals(0f, photoFieldFloat("tx"), .5f)
+            assertEquals(0f, photoFieldFloat("ty"), .5f)
+            assertTrue(photo().isAtRightEdge())
+        }
+    }
+
+    @Test fun singleTapTogglesViewerOverlayBar() {
+        val bar = main { field("viewerOverlayBar") as View }
+        assertEquals(View.GONE, main { bar.visibility })
+        val x = main { photo().width * .5f }
+        val y = main { photo().height * .5f }
+        val now = SystemClock.uptimeMillis()
+        main {
+            sendPhotoTouch(MotionEvent.ACTION_DOWN, now, now, x, y)
+            sendPhotoTouch(MotionEvent.ACTION_UP, now, now + 40, x, y)
+        }
+        await { bar.visibility == View.VISIBLE }
+    }
+
     private fun dispatchScroll(axis: Int, value: Float): Boolean {
         val properties = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE }
         val coords = MotionEvent.PointerCoords().apply { x = 1f; y = 1f; setAxisValue(axis, value) }

@@ -42,6 +42,9 @@ internal class GalleryScanner(
         if (!includeHidden && isSkippedSharedFolder(rootCanonical, canonical)) return
         if (!visited.add(canonical)) return
         val files = try { dir.listFiles() } catch (_: Exception) { null } ?: return
+        if (!includeHidden && files.any { it.isFile && it.name.equals(".nomedia", ignoreCase = true) }) {
+            return
+        }
         val photos = mutableListOf<Pic>()
         var hasSignature = false
         for (file in files) {
@@ -66,6 +69,37 @@ internal class GalleryScanner(
         return relative == "android/data" || relative.startsWith("android/data/") ||
             relative == "android/obb" || relative.startsWith("android/obb/")
     }
+}
+
+internal fun hasNomediaFile(dir: File): Boolean = try {
+    val files = dir.listFiles() ?: return false
+    files.any { it.isFile && it.name.equals(".nomedia", ignoreCase = true) }
+} catch (_: SecurityException) {
+    false
+}
+
+internal fun hasNomediaInAncestors(
+    dir: File,
+    stopAt: File? = null,
+    memo: MutableMap<String, Boolean>? = null,
+): Boolean {
+    val boundary = stopAt?.let {
+        try { it.canonicalFile } catch (_: Exception) { it.absoluteFile }
+    }
+    var current: File? = try { dir.canonicalFile } catch (_: Exception) { dir.absoluteFile }
+    while (current != null) {
+        if (boundary != null && current != boundary && !current.path.startsWith(boundary.path + File.separator)) {
+            break
+        }
+        val path = current.path
+        val hasNomedia = memo?.get(path) ?: hasNomediaFile(current).also { memo?.set(path, it) }
+        if (hasNomedia) return true
+        if (boundary != null && current == boundary) break
+        val parent = current.parentFile ?: break
+        if (parent == current) break
+        current = parent
+    }
+    return false
 }
 
 internal const val DEFAULT_CROWN_SENSITIVITY = 0.4f

@@ -1,6 +1,6 @@
 # MiniPic 发布与签名流程
 
-当前发布目标为 **0.1.2（versionCode 12，Git 标签 `v0.1.2`）**。下方旧版本的产物及覆盖安装记录仅作历史参考。
+当前发布目标为 **0.2.0-Beta（versionCode 13，分支 `0.2.0-Beta`）**。下方旧版本的产物及覆盖安装记录仅作历史参考。
 
 ## 仓库外签名配置（本地）
 
@@ -19,7 +19,7 @@ keyPassword=YOUR_KEY_PASSWORD
 
 ## GitHub Actions 签名构建
 
-仓库已提供 [`Build Signed Release APK`](../../.github/workflows/build-release-apk.yml) 工作流（支持 `release/**` 分支推送与 `workflow_dispatch` 手动触发），需提前配置以下 4 个加密 Secrets：
+仓库已提供 [`Build Signed Release APK`](../../.github/workflows/build-release-apk.yml) 工作流（支持 `*-beta`、`*-Beta`、`release/**` 分支推送与 `workflow_dispatch` 手动触发），需提前配置以下 4 个加密 Secrets：
 
 - `MINIPIC_KEYSTORE_BASE64`：发布 `.p12`/`.jks` 文件的 Base64 内容
 - `MINIPIC_STORE_PASSWORD`：密钥库密码
@@ -30,7 +30,7 @@ keyPassword=YOUR_KEY_PASSWORD
 
 ## 本地构建签名包
 
-在 JDK 17 与 Android SDK 35 环境下进入 `android/`：
+在 JDK 17 与 Android SDK 36 环境下进入 `android/`：
 
 ```powershell
 $env:MINIPIC_KEYSTORE_PROPERTIES = Join-Path $env:USERPROFILE '.config\minipic\keystore.properties'
@@ -57,11 +57,11 @@ cd android
 ## 验证签名与版本
 
 ```bash
-"$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs \
+"$ANDROID_SDK_ROOT/build-tools/36.0.0/apksigner" verify --verbose --print-certs \
   android/app/build/outputs/apk/release/app-universal-release.apk
 ```
 
-确认 `applicationId` 为 `mini.pic`、`versionCode` 为 `12`、`versionName` 为 `0.1.2`，并核对发布证书 SHA-256（证书指纹仅在受保护的发布记录中比对，不写入仓库文档）。
+确认 `applicationId` 为 `mini.pic`、`versionCode` 为 `13`、`versionName` 为 `0.2.0-Beta`，并核对发布证书 SHA-256（证书指纹仅在受保护的发布记录中比对，不写入仓库文档）。
 
 ## 密钥维护
 

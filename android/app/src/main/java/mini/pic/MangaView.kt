@@ -1,5 +1,8 @@
 package mini.pic
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -9,11 +12,15 @@ import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.widget.OverScroller
+import mini.ui.MiniEasing
+import mini.ui.MiniTokens
+import mini.ui.MiniTransitions
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 private const val MANGA_BITMAP_KEEP_RADIUS = 2
@@ -55,6 +62,7 @@ class MangaView(
     private val readMetrics: (Pic) -> MangaPageMetrics?,
     private val loadBitmap: (Pic, Int) -> Bitmap?,
     private val initialPage: Int = 0,
+    private val initialPageOffsetRatio: Float = 0f,
 ) : View(context), ViewerSurface {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val drawRect = RectF()
@@ -71,20 +79,26 @@ class MangaView(
     private var lastX = 0f
     private var lastY = 0f
     private var dragging = false
+    private var flinging = false
     private var velocityTracker: VelocityTracker? = null
     private val scroller = OverScroller(context)
+    private var resetAnimator: ValueAnimator? = null
     private var generation = 0L
     private var sizesRequested = false
     private var pendingMetrics = 0
     private var layoutReady = false
-    private var restoredInitialPage = initialPage <= 0
+    private var restoredInitialPage = initialPage <= 0 && initialPageOffsetRatio <= 0f
     var onPageChanged: ((Int) -> Unit)? = null
+    var onScrollIdle: (() -> Unit)? = null
+    var onSingleTap: (() -> Unit)? = null
     private var currentPage = -1
 
     private val zoomGestures = ZoomGestureHelper(
         context = context,
         currentScale = { zoom },
         applyScale = ::applyScale,
+        onDoubleTapReset = ::resetZoomAnimated,
+        onSingleTap = { onSingleTap?.invoke() },
     )
 
     init {
@@ -140,9 +154,91 @@ class MangaView(
 
     override fun isAtFitScale(): Boolean = false
 
+    fun isAtRightEdge(): Boolean {
+        if (zoom <= 1.015f) return true
+        val maxPan = max(0f, (width * zoom - width) / 2f)
+        return maxPan <= 1f || panX <= -maxPan + 1f
+    }
+
+    internal fun currentProgress(): MangaReadingProgress? {
+        if (!layoutReady || pages.isEmpty()) return null
+        return calculateMangaProgress(pages, pageTops, contentOffset, zoom)
+    }
+
     override fun zoomBy(delta: Float) {
-        scroller.abortAnimation()
+        cancelResetAnimation()
+        stopFling()
         applyScale(zoom * exp(delta * .055f), width / 2f, height / 2f, width / 2f, height / 2f)
+    }
+
+    private fun resetZoomAnimated() {
+        if (abs(zoom - 1f) <= 0.015f && abs(panX) <= 0.5f) return
+        cancelResetAnimation()
+        stopFling()
+        val startZoom = zoom
+        val startPanX = panX
+        val startOffset = contentOffset
+        val targetState = mangaZoomState(
+            MangaZoomState(startZoom, startPanX, startOffset),
+            width.toFloat(),
+            1f,
+            width / 2f,
+            height / 2f,
+        )
+        val maxTargetOffset = if (layoutReady) max(0f, pageTops.last() - height) else Float.MAX_VALUE
+        val targetOffset = targetState.contentOffset.coerceIn(0f, maxTargetOffset)
+        val duration = MiniTokens.Dark.motion.pageEnterMs.toLong()
+        if (!MiniTransitions.isEnabled(context) || duration <= 0L) {
+            zoom = 1f
+            panX = 0f
+            contentOffset = targetOffset
+            clampPosition()
+            invalidate()
+            scheduleVisibleLoads()
+            onScrollIdle?.invoke()
+            return
+        }
+        var cancelled = false
+        resetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            this.duration = duration
+            interpolator = MiniTransitions.interpolator(MiniEasing.Standard)
+            addUpdateListener { animator ->
+                val fraction = animator.animatedValue as Float
+                zoom = (startZoom * (1f / startZoom).pow(fraction)).coerceIn(.5f, 4f)
+                panX = startPanX * (1f - fraction)
+                contentOffset = startOffset + (targetOffset - startOffset) * fraction
+                clampPosition()
+                postInvalidateOnAnimation()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (resetAnimator === animation) resetAnimator = null
+                    if (cancelled) return
+                    zoom = 1f
+                    panX = 0f
+                    contentOffset = targetOffset
+                    clampPosition()
+                    postInvalidateOnAnimation()
+                    scheduleVisibleLoads()
+                    onScrollIdle?.invoke()
+                }
+            })
+            start()
+        }
+    }
+
+    private fun cancelResetAnimation() {
+        resetAnimator?.cancel()
+        resetAnimator = null
+    }
+
+    private fun stopFling() {
+        flinging = false
+        scroller.abortAnimation()
     }
 
     private fun applyScale(
@@ -152,6 +248,8 @@ class MangaView(
         targetX: Float = anchorX,
         targetY: Float = anchorY
     ) {
+        cancelResetAnimation()
+        stopFling()
         val state = mangaZoomState(
             MangaZoomState(zoom, panX, contentOffset),
             width.toFloat(),
@@ -175,7 +273,8 @@ class MangaView(
 
     fun scrollByDistance(delta: Float) {
         if (delta == 0f) return
-        scroller.abortAnimation()
+        cancelResetAnimation()
+        stopFling()
         contentOffset += delta
         clampPosition()
         invalidate()
@@ -183,10 +282,15 @@ class MangaView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        val wasDoubleTap = zoomGestures.doubleTapZooming
         zoomGestures.onTouchEvent(event)
+        if (zoomGestures.doubleTapZooming || zoomGestures.isScaling) {
+            parent?.requestDisallowInterceptTouchEvent(true)
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                scroller.abortAnimation()
+                stopFling()
+                if (!zoomGestures.doubleTapZooming) cancelResetAnimation()
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain()
                 velocityTracker?.addMovement(event)
@@ -195,11 +299,14 @@ class MangaView(
                 dragging = !zoomGestures.doubleTapZooming
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                stopFling()
+                cancelResetAnimation()
                 zoomGestures.cancelDoubleTap()
                 dragging = false
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 zoomGestures.cancelDoubleTap()
+                velocityTracker?.clear()
                 val remaining = if (event.actionIndex == 0) 1 else 0
                 lastX = event.getX(remaining)
                 lastY = event.getY(remaining)
@@ -224,10 +331,15 @@ class MangaView(
                 velocityTracker?.recycle()
                 velocityTracker = null
                 dragging = false
-                val maxOffset = max(0f, totalHeight() - height).roundToInt()
-                if (abs(velocityY) > 200 && maxOffset > 0) {
-                    scroller.fling(0, contentOffset.roundToInt(), 0, -velocityY, 0, 0, 0, maxOffset)
-                    postInvalidateOnAnimation()
+                if (!wasDoubleTap) {
+                    val maxOffset = max(0f, totalHeight() - height).roundToInt()
+                    if (abs(velocityY) > 200 && maxOffset > 0) {
+                        flinging = true
+                        scroller.fling(0, contentOffset.roundToInt(), 0, -velocityY, 0, 0, 0, maxOffset)
+                        postInvalidateOnAnimation()
+                    } else if (layoutReady) {
+                        onScrollIdle?.invoke()
+                    }
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -245,7 +357,14 @@ class MangaView(
             contentOffset = scroller.currY.toFloat()
             clampPosition()
             scheduleVisibleLoads()
+            if (scroller.isFinished) {
+                flinging = false
+                onScrollIdle?.invoke()
+            }
             postInvalidateOnAnimation()
+        } else if (flinging) {
+            flinging = false
+            onScrollIdle?.invoke()
         }
     }
 
@@ -270,7 +389,9 @@ class MangaView(
                         if (!restoredInitialPage) {
                             restoredInitialPage = true
                             val clamped = initialPage.coerceIn(pages.indices)
-                            contentOffset = pageTops[clamped] * zoom
+                            val pageTop = pageTops[clamped]
+                            val pageSpan = pageTops[clamped + 1] - pageTop
+                            contentOffset = (pageTop + initialPageOffsetRatio.coerceIn(0f, 0.999f) * pageSpan) * zoom
                             currentPage = clamped
                         }
                         clampPosition()
@@ -368,9 +489,14 @@ class MangaView(
     }
 
     override fun onDetachedFromWindow() {
+        cancelResetAnimation()
+        stopFling()
         generation++
         velocityTracker?.recycle()
         velocityTracker = null
+        onPageChanged = null
+        onScrollIdle = null
+        onSingleTap = null
         metricsFutures.forEach { it.cancel(true) }
         metricsFutures.clear()
         bitmapFutures.values.forEach { it.cancel(true) }

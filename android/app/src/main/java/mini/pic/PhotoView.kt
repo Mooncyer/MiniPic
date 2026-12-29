@@ -1,5 +1,8 @@
 package mini.pic
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -9,19 +12,28 @@ import android.graphics.Rect
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.Drawable
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.widget.OverScroller
 import androidx.exifinterface.media.ExifInterface
+import mini.ui.MiniEasing
+import mini.ui.MiniTokens
+import mini.ui.MiniTransitions
+import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 private const val REGION_OVERSCAN = 1.25f
 private const val REGION_PIXEL_BUDGET = 4_000_000
 
-/** Interactive single-photo canvas with preview scaling, region detail overlays, and vertical swipe paging. */
+/** Interactive single-photo canvas with preview scaling, region detail overlays, fling, reset, and vertical swipe paging. */
 class PhotoView(context: Context) : View(context) {
+    private val viewConfig = ViewConfiguration.get(context)
     private var drawable: Drawable? = null
     private var detailBitmap: Bitmap? = null
     private var detailSource = Rect()
@@ -41,8 +53,12 @@ class PhotoView(context: Context) : View(context) {
     private var dragging = false
     private var detailToken = 0L
     private var photoAngle = 0
-    private val verticalSwipe = PhotoSwipe(ViewConfiguration.get(context).scaledTouchSlop.toFloat())
+    private val verticalSwipe = PhotoSwipe(viewConfig.scaledTouchSlop.toFloat())
     private var swipeAllowed = false
+    private var velocityTracker: VelocityTracker? = null
+    private val scroller = OverScroller(context)
+    private var flinging = false
+    private var resetAnimator: ValueAnimator? = null
     private val detailMatrix = Matrix()
     private val detailPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var detailMatrixValid = false
@@ -50,6 +66,7 @@ class PhotoView(context: Context) : View(context) {
     var onPageDrag: ((Float) -> Unit)? = null
     var onPageRelease: ((Int) -> Unit)? = null
     var onPhotoTouch: ((Boolean) -> Unit)? = null
+    var onSingleTap: (() -> Unit)? = null
     var pageEntryBias = 0f
         set(value) {
             if (field == value) return
@@ -62,9 +79,13 @@ class PhotoView(context: Context) : View(context) {
         context = context,
         currentScale = { userScale },
         applyScale = ::applyScale,
+        onDoubleTapReset = ::resetZoomAnimated,
+        onSingleTap = { onSingleTap?.invoke() },
     )
 
     fun setPhotoRotation(degrees: Float) {
+        cancelResetAnimation()
+        stopFling()
         photoAngle = ((degrees.roundToInt() % 360) + 360) % 360
         updateFitScale()
         postInvalidateOnAnimation()
@@ -86,6 +107,8 @@ class PhotoView(context: Context) : View(context) {
     }
 
     fun setDrawable(value: Drawable?) {
+        cancelResetAnimation()
+        stopFling()
         (drawable as? Animatable)?.stop()
         drawable?.callback = null
         drawable = value
@@ -173,9 +196,77 @@ class PhotoView(context: Context) : View(context) {
 
     fun isAtFitScale() = userScale <= 1.015f
 
+    fun isAtRightEdge(): Boolean {
+        if (isAtFitScale()) return true
+        val scale = fitScale * userScale
+        val maxX = max(0f, (displayedWidth * scale - width) / 2f)
+        return maxX <= 1f || tx <= -maxX + 1f
+    }
+
     fun zoomBy(delta: Float) {
+        cancelResetAnimation()
+        stopFling()
         val targetScale = (userScale * exp(delta * .055f)).coerceIn(.1f, 20f)
         applyScale(targetScale, width / 2f, height / 2f, width / 2f, height / 2f)
+    }
+
+    private fun resetZoomAnimated() {
+        if (abs(userScale - 1f) <= 0.015f && abs(tx) <= 0.5f && abs(ty) <= 0.5f) return
+        cancelResetAnimation()
+        stopFling()
+        val startScale = userScale
+        val startTx = tx
+        val startTy = ty
+        val duration = MiniTokens.Dark.motion.pageEnterMs.toLong()
+        if (!MiniTransitions.isEnabled(context) || duration <= 0L) {
+            userScale = 1f
+            tx = 0f
+            ty = 0f
+            clamp()
+            invalidate()
+            requestDetailUpdate()
+            return
+        }
+        var cancelled = false
+        resetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            this.duration = duration
+            interpolator = MiniTransitions.interpolator(MiniEasing.Standard)
+            addUpdateListener { animator ->
+                val fraction = animator.animatedValue as Float
+                userScale = (startScale * (1f / startScale).pow(fraction)).coerceIn(.1f, 20f)
+                tx = startTx * (1f - fraction)
+                ty = startTy * (1f - fraction)
+                clamp()
+                postInvalidateOnAnimation()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (resetAnimator === animation) resetAnimator = null
+                    if (cancelled) return
+                    userScale = 1f
+                    tx = 0f
+                    ty = 0f
+                    clamp()
+                    postInvalidateOnAnimation()
+                    requestDetailUpdate()
+                }
+            })
+            start()
+        }
+    }
+
+    private fun cancelResetAnimation() {
+        resetAnimator?.cancel()
+        resetAnimator = null
+    }
+
+    private fun stopFling() {
+        flinging = false
+        scroller.abortAnimation()
     }
 
     private fun applyScale(
@@ -185,6 +276,8 @@ class PhotoView(context: Context) : View(context) {
         targetX: Float = anchorX,
         targetY: Float = anchorY,
     ) {
+        cancelResetAnimation()
+        stopFling()
         val boundedScale = targetScale.coerceIn(.1f, 20f)
         val factor = boundedScale / userScale
         if (factor.isFinite() && factor > 0f) {
@@ -291,9 +384,18 @@ class PhotoView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        val wasDoubleTap = zoomGestures.doubleTapZooming
         zoomGestures.onTouchEvent(event)
+        if (zoomGestures.doubleTapZooming || zoomGestures.isScaling) {
+            parent?.requestDisallowInterceptTouchEvent(true)
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                stopFling()
+                if (!zoomGestures.doubleTapZooming) cancelResetAnimation()
+                resetVelocity()
+                velocityTracker = VelocityTracker.obtain()
+                addVelocityMovement(event)
                 lastX = event.rawX
                 lastY = event.rawY
                 verticalSwipe.reset()
@@ -302,23 +404,48 @@ class PhotoView(context: Context) : View(context) {
                 dragging = userScale > 1f && !zoomGestures.doubleTapZooming
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                stopFling()
+                cancelResetAnimation()
                 zoomGestures.cancelDoubleTap()
                 dragging = false
                 cancelPhotoSwipe()
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 zoomGestures.cancelDoubleTap()
+                velocityTracker?.clear()
                 val remaining = if (event.actionIndex == 0) 1 else 0
                 lastX = event.getX(remaining) + event.rawX - event.x
                 lastY = event.getY(remaining) + event.rawY - event.y
                 dragging = userScale > 1f
             }
-            MotionEvent.ACTION_MOVE -> movePhoto(event)
+            MotionEvent.ACTION_MOVE -> {
+                addVelocityMovement(event)
+                movePhoto(event)
+            }
             MotionEvent.ACTION_UP -> {
-                if (swipeAllowed) {
+                addVelocityMovement(event)
+                velocityTracker?.computeCurrentVelocity(1000, viewConfig.scaledMaximumFlingVelocity.toFloat())
+                val velocityX = velocityTracker?.xVelocity ?: 0f
+                val velocityY = velocityTracker?.yVelocity ?: 0f
+                resetVelocity()
+                if (!wasDoubleTap && swipeAllowed) {
                     movePhoto(event)
-                    val threshold = PHOTO_PAGE_SWIPE_THRESHOLD_DP * resources.displayMetrics.density
-                    onPageRelease?.invoke(verticalSwipe.step(threshold))
+                    val density = resources.displayMetrics.density
+                    val threshold = photoPageThresholdPx(height, density)
+                    val hadSwipeDistance = verticalSwipe.distance != 0f
+                    val step = verticalSwipe.step(
+                        threshold = threshold,
+                        velocityY = velocityY,
+                        flingVelocity = PHOTO_PAGE_FLING_VELOCITY_DP * density,
+                        minFlingDistance = PHOTO_PAGE_FLING_MIN_DISTANCE_DP * density,
+                        cancelVelocity = PHOTO_PAGE_CANCEL_VELOCITY_DP * density,
+                    )
+                    onPageRelease?.invoke(step)
+                    if (step == 0 && !hadSwipeDistance && dragging && userScale > 1f) {
+                        maybeFling(velocityX, velocityY)
+                    }
+                } else if (!wasDoubleTap && dragging && userScale > 1f) {
+                    maybeFling(velocityX, velocityY)
                 }
                 swipeAllowed = false
                 verticalSwipe.reset()
@@ -327,6 +454,7 @@ class PhotoView(context: Context) : View(context) {
                 performClick()
             }
             MotionEvent.ACTION_CANCEL -> {
+                resetVelocity()
                 dragging = false
                 zoomGestures.cancelDoubleTap()
                 cancelPhotoSwipe()
@@ -334,6 +462,59 @@ class PhotoView(context: Context) : View(context) {
             }
         }
         return true
+    }
+
+    private fun maybeFling(velocityX: Float, velocityY: Float) {
+        if (hypot(velocityX, velocityY) < viewConfig.scaledMinimumFlingVelocity) return
+        val scale = fitScale * userScale
+        val maxX = max(0f, (displayedWidth * scale - width) / 2f).roundToInt()
+        val maxY = max(0f, (displayedHeight * scale - height) / 2f).roundToInt()
+        if (maxX <= 0 && maxY <= 0) return
+        flinging = true
+        scroller.fling(
+            tx.roundToInt(),
+            ty.roundToInt(),
+            velocityX.roundToInt(),
+            velocityY.roundToInt(),
+            -maxX,
+            maxX,
+            -maxY,
+            maxY,
+        )
+        postInvalidateOnAnimation()
+    }
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            tx = scroller.currX.toFloat()
+            ty = scroller.currY.toFloat()
+            clamp()
+            if (scroller.isFinished) {
+                flinging = false
+                requestDetailUpdate()
+            }
+            postInvalidateOnAnimation()
+        } else if (flinging) {
+            flinging = false
+            requestDetailUpdate()
+        }
+    }
+
+    private fun addVelocityMovement(event: MotionEvent) {
+        val tracker = velocityTracker ?: return
+        val ox = event.rawX - event.x
+        val oy = event.rawY - event.y
+        event.offsetLocation(ox, oy)
+        try {
+            tracker.addMovement(event)
+        } finally {
+            event.offsetLocation(-ox, -oy)
+        }
+    }
+
+    private fun resetVelocity() {
+        velocityTracker?.recycle()
+        velocityTracker = null
     }
 
     private fun cancelPhotoSwipe() {
@@ -376,12 +557,16 @@ class PhotoView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        cancelResetAnimation()
+        stopFling()
+        resetVelocity()
         animate().cancel()
         (drawable as? Animatable)?.stop()
         drawable?.let { unscheduleDrawable(it) }
         drawable?.callback = null
         drawable = null
         onViewportChanged = null
+        onSingleTap = null
         clearDetailBitmap()
         super.onDetachedFromWindow()
     }

@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [main, master, "release/**"]
+    branches: [main, master, "*-beta", "*-Beta", "release/**"]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -22,26 +22,26 @@ jobs:
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Ensure Android SDK 35 packages
+      - name: Ensure Android SDK 36 packages
         run: |
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@v4
+        uses: gradle/actions/wrapper-validation@v6.5.0
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6.5.0
 
       - name: Run unit tests, lint, debug, androidTest, and unsigned release builds
         working-directory: android

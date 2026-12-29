@@ -359,6 +359,56 @@ class GalleryModelTest {
     }
 
     @Test
+    fun scannerRespectsNomediaForDirectoriesSubtreesAndHiddenSwitch() {
+        val root = temporaryFolder.newFolder("nomedia-storage")
+        val visible = File(root, "Pictures/Visible").apply { mkdirs() }
+        File(visible, "ok.jpg").writeBytes(byteArrayOf(1))
+
+        val blocked = File(root, "Pictures/Blocked").apply { mkdirs() }
+        File(blocked, ".nomedia").writeBytes(byteArrayOf())
+        File(blocked, "hidden.jpg").writeBytes(byteArrayOf(1))
+        File(blocked, GALLERY_SIGNATURE).writeBytes(byteArrayOf(1))
+
+        val blockedChild = File(blocked, "Child/Sub").apply { mkdirs() }
+        File(blockedChild, "nested.png").writeBytes(byteArrayOf(1))
+        File(blockedChild, GALLERY_SIGNATURE).writeBytes(byteArrayOf(1))
+
+        val caseVariant = File(root, "Pictures/MixedCase").apply { mkdirs() }
+        File(caseVariant, ".NoMedia").writeBytes(byteArrayOf())
+        File(caseVariant, "case.webp").writeBytes(byteArrayOf(1))
+
+        val dirNamedNomedia = File(root, "Pictures/DirMarker/.nomedia").apply { mkdirs() }
+        val albumWithNomediaDir = dirNamedNomedia.parentFile!!
+        File(albumWithNomediaDir, "still-visible.jpg").writeBytes(byteArrayOf(1))
+
+        val skipped = GalleryScanner(root, includeHidden = false).scan()
+        assertEquals(setOf(visible.absolutePath, albumWithNomediaDir.absolutePath), skipped.keys)
+
+        val included = GalleryScanner(root, includeHidden = true).scan()
+        assertTrue(included.containsKey(visible.absolutePath))
+        assertTrue(included.containsKey(blocked.absolutePath))
+        assertTrue(included.containsKey(blockedChild.absolutePath))
+        assertTrue(included.containsKey(caseVariant.absolutePath))
+
+        val memo = hashMapOf<String, Boolean>()
+        assertTrue(hasNomediaInAncestors(blockedChild, stopAt = root, memo = memo))
+        assertTrue(hasNomediaInAncestors(caseVariant, stopAt = root, memo = memo))
+        assertFalse(hasNomediaInAncestors(visible, stopAt = root, memo = memo))
+        assertFalse(hasNomediaInAncestors(albumWithNomediaDir, stopAt = root, memo = memo))
+    }
+
+    @Test
+    fun scannerSkipsEntireRootWhenRootContainsNomedia() {
+        val root = temporaryFolder.newFolder("nomedia-root")
+        File(root, ".nomedia").writeBytes(byteArrayOf())
+        val album = File(root, "Pictures/Trips").apply { mkdirs() }
+        File(album, "trip.jpg").writeBytes(byteArrayOf(1))
+
+        assertTrue(GalleryScanner(root, includeHidden = false).scan().isEmpty())
+        assertTrue(GalleryScanner(root, includeHidden = true).scan().containsKey(album.absolutePath))
+    }
+
+    @Test
     fun scannerSkipsAndroidDataObbAndRespectsMaxDepth() {
         val root = temporaryFolder.newFolder("storage")
         val appData = File(root, "Android/data/com.example/cache").apply { mkdirs() }
