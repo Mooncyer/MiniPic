@@ -23,6 +23,7 @@ import mini.ui.MiniTransitions
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -68,6 +69,7 @@ class PhotoView(context: Context) : View(context) {
     var onPhotoTouch: ((Boolean) -> Unit)? = null
     var onSingleTap: (() -> Unit)? = null
     var motion: MiniMotion = MiniTokens.Dark.motion
+    var preserveStateOnDetach: Boolean = false
     var pageEntryBias = 0f
         set(value) {
             if (field == value) return
@@ -218,7 +220,16 @@ class PhotoView(context: Context) : View(context) {
         val startScale = userScale
         val startTx = tx
         val startTy = ty
-        val duration = motion.pageEnterMs.toLong()
+        val scaleDelta = abs(ln(startScale.coerceAtLeast(0.01f)))
+        val panSpan = max(width, height).coerceAtLeast(1).toFloat()
+        val panDelta = hypot(startTx, startTy) / panSpan
+        val resetFraction = max(scaleDelta / ln(4f), panDelta).coerceIn(0f, 1f)
+        val duration = MiniTransitions.settleDuration(
+            remaining = resetFraction,
+            span = 1f,
+            fullMs = motion.pageEnterMs.toLong(),
+            minMs = motion.minSettleMs.toLong(),
+        )
         if (!MiniTransitions.isEnabled(context) || duration <= 0L) {
             userScale = 1f
             tx = 0f
@@ -231,7 +242,7 @@ class PhotoView(context: Context) : View(context) {
         var cancelled = false
         resetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             this.duration = duration
-            interpolator = MiniTransitions.interpolator(motion.standardEasing)
+            interpolator = MiniTransitions.interpolator(motion.enterEasing)
             addUpdateListener { animator ->
                 val fraction = animator.animatedValue as Float
                 userScale = (startScale * (1f / startScale).pow(fraction)).coerceIn(.1f, 20f)
@@ -564,11 +575,22 @@ class PhotoView(context: Context) : View(context) {
         animate().cancel()
         (drawable as? Animatable)?.stop()
         drawable?.let { unscheduleDrawable(it) }
+        if (!preserveStateOnDetach) release()
+        super.onDetachedFromWindow()
+    }
+
+    fun release() {
+        preserveStateOnDetach = false
+        cancelResetAnimation()
+        stopFling()
+        resetVelocity()
+        animate().cancel()
+        (drawable as? Animatable)?.stop()
+        drawable?.let { unscheduleDrawable(it) }
         drawable?.callback = null
         drawable = null
         onViewportChanged = null
         onSingleTap = null
         clearDetailBitmap()
-        super.onDetachedFromWindow()
     }
 }

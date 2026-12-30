@@ -19,6 +19,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -91,6 +92,7 @@ class MangaView(
     private var restoredInitialPage = initialPage <= 0 && initialPageOffsetRatio <= 0f
     var onPageChanged: ((Int) -> Unit)? = null
     var onScrollIdle: (() -> Unit)? = null
+    var preserveStateOnDetach: Boolean = false
     var onSingleTap: (() -> Unit)? = null
     private var currentPage = -1
 
@@ -188,7 +190,15 @@ class MangaView(
         )
         val maxTargetOffset = if (layoutReady) max(0f, pageTops.last() - height) else Float.MAX_VALUE
         val targetOffset = targetState.contentOffset.coerceIn(0f, maxTargetOffset)
-        val duration = motion.pageEnterMs.toLong()
+        val scaleDelta = abs(ln(startZoom.coerceAtLeast(0.01f)))
+        val panDelta = if (width > 0) abs(startPanX) / width.toFloat() else 0f
+        val resetFraction = max(scaleDelta / ln(4f), panDelta).coerceIn(0f, 1f)
+        val duration = MiniTransitions.settleDuration(
+            remaining = resetFraction,
+            span = 1f,
+            fullMs = motion.pageEnterMs.toLong(),
+            minMs = motion.minSettleMs.toLong(),
+        )
         if (!MiniTransitions.isEnabled(context) || duration <= 0L) {
             zoom = 1f
             panX = 0f
@@ -202,7 +212,7 @@ class MangaView(
         var cancelled = false
         resetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             this.duration = duration
-            interpolator = MiniTransitions.interpolator(motion.standardEasing)
+            interpolator = MiniTransitions.interpolator(motion.enterEasing)
             addUpdateListener { animator ->
                 val fraction = animator.animatedValue as Float
                 zoom = (startZoom * (1f / startZoom).pow(fraction)).coerceIn(.5f, 4f)
@@ -489,7 +499,34 @@ class MangaView(
         panX = panX.coerceIn(-maxPan, maxPan)
     }
 
+    fun resumeLoads() {
+        preserveStateOnDetach = false
+        if (layoutReady) {
+            scheduleVisibleLoads()
+            invalidate()
+        } else if (width > 0) {
+            requestMetrics()
+        }
+    }
+
     override fun onDetachedFromWindow() {
+        cancelResetAnimation()
+        stopFling()
+        generation++
+        velocityTracker?.recycle()
+        velocityTracker = null
+        metricsFutures.forEach { it.cancel(true) }
+        metricsFutures.clear()
+        bitmapFutures.values.forEach { it.cancel(true) }
+        bitmapFutures.clear()
+        loading.clear()
+        if (!layoutReady) sizesRequested = false
+        if (!preserveStateOnDetach) release()
+        super.onDetachedFromWindow()
+    }
+
+    fun release() {
+        preserveStateOnDetach = false
         cancelResetAnimation()
         stopFling()
         generation++
@@ -506,6 +543,5 @@ class MangaView(
         bitmaps.clear()
         bitmapScales.clear()
         loading.clear()
-        super.onDetachedFromWindow()
     }
 }

@@ -175,12 +175,21 @@ class MainActivity : Activity() {
     private var cachedSettingsPage: View? = null
     private var cachedViewerPage: View? = null
     private var cachedActionsPage: View? = null
+    private var albumsSelectionDirty = false
+    private var selectBody: LinearLayout? = null
+    private var selectRows = linkedMapOf<String, MotionSwitchRow>()
+    private var selectEmptyView: View? = null
+    private var pickerBody: LinearLayout? = null
+    private var pickerRows = linkedMapOf<String, View>()
+    private var pickerEmptyView: View? = null
+    private var actionsBody: LinearLayout? = null
     private val settingsWarmup = Runnable { prewarmSettingsPage() }
     private var horizontalDragView: View? = null
     private var horizontalGestureActive = false
     private var edgeUnderlayView: View? = null
     private var edgeUnderlayPage: Page? = null
     private var edgeUnderlayFromCache = false
+    private var edgeSettleAnimator: android.animation.ValueAnimator? = null
     private var pendingEdgeTop: View? = null
     private var pendingEdgeUnderlay: View? = null
     private var pendingEdgeOffset = 0f
@@ -212,17 +221,7 @@ class MainActivity : Activity() {
 
     private fun prewarmSettingsPage() {
         if (page != Page.ALBUMS || cachedSettingsPage != null || isFinishing || isDestroyed) return
-        val prepared = buildSettingsPage(activate = false)
-        cachedSettingsPage = prepared
-        val width = stableRoot.width
-        val height = stableRoot.height
-        if (width > 0 && height > 0) {
-            prepared.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
-            )
-            prepared.layout(0, 0, width, height)
-        }
+        cachedSettingsPage = buildSettingsPage(activate = false)
     }
 
     private fun settingsPage(activate: Boolean = true): View {
@@ -448,7 +447,7 @@ class MainActivity : Activity() {
         albumActionFolder = null
         pendingRestoreState = null
         clearEdgeUnderlay(returnToCache = false)
-        cachedViewerPage = null
+        discardViewerCache()
         cachedActionsPage = null
         stableRoot.removeCallbacks(settingsWarmup)
         intent = newIntent
@@ -506,7 +505,7 @@ class MainActivity : Activity() {
 
     private fun showPermissionHint() {
         permissionDenied = true
-        if (page == Page.ALBUMS && albums.isEmpty()) albumAdapter?.notifyItemChanged(0)
+        if (page == Page.ALBUMS && albums.isEmpty()) albumAdapter?.refreshEmptyStatusIfChanged()
         toast(getString(R.string.gallery_permission_denied))
     }
 
@@ -660,7 +659,7 @@ class MainActivity : Activity() {
                     apply()
                 }
                 if (changed) replaceAlbumsGrid()
-                else if (albumAdapter?.itemCount == 1) albumAdapter?.notifyItemChanged(0)
+                else albumAdapter?.refreshEmptyStatusIfChanged()
                 when (page) {
                     Page.PICK_ALBUM -> rebuildAlbumPicker()
                     Page.SELECT_ALBUMS -> rebuildAlbumSelection()
@@ -789,9 +788,36 @@ class MainActivity : Activity() {
         else -> null
     }
 
+    private fun findPhotoView(view: View): PhotoView? {
+        if (view is PhotoView) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findPhotoView(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun findMangaView(view: View): MangaView? {
+        if (view is MangaView) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findMangaView(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun discardViewerCache() {
+        val cached = cachedViewerPage ?: return
+        cachedViewerPage = null
+        findPhotoView(cached)?.release()
+        findMangaView(cached)?.release()
+    }
+
     private fun restoreViewerBindings() {
-        applySystemBars(true)
         viewer?.let { photo ->
+            photo.preserveStateOnDetach = false
             photo.setPlaybackActive(activityResumed)
             val uri = viewerUri
             photo.onViewportChanged = if (viewerSupportsDetail && uri != null) {
@@ -799,6 +825,7 @@ class MainActivity : Activity() {
             } else null
             if (viewerSupportsDetail) photo.requestDetailUpdate()
         }
+        mangaViewer?.resumeLoads()
         updateViewerCounter()
         prefetchViewerNeighbors()
     }
@@ -832,7 +859,13 @@ class MainActivity : Activity() {
         applyPendingEdgeDrag()
     }
 
+    private fun cancelEdgeSettle() {
+        edgeSettleAnimator?.cancel()
+        edgeSettleAnimator = null
+    }
+
     private fun cancelEdgeDragFrame() {
+        cancelEdgeSettle()
         stableRoot.removeCallbacks(edgeDragFrame)
         edgeDragScheduled = false
         pendingEdgeTop = null
@@ -851,10 +884,14 @@ class MainActivity : Activity() {
         if (underlay.parent === stableRoot) stableRoot.removeView(underlay)
         if (returnToCache && target != null && (fromCache || target == Page.ALBUMS)) {
             restoreCacheView(target, underlay)
+        } else if (target == Page.VIEWER) {
+            findPhotoView(underlay)?.release()
+            findMangaView(underlay)?.release()
         }
     }
 
     private fun handleEdgeProgress(dx: Float) {
+        cancelEdgeSettle()
         val top = stableRoot.getChildAt(stableRoot.childCount - 1)
         if (horizontalDragView == null) {
             horizontalDragView = top
@@ -892,21 +929,44 @@ class MainActivity : Activity() {
         if (top != null && top.parent === stableRoot && stableRoot.getChildAt(stableRoot.childCount - 1) === top) {
             if (!cancelled && onEdgeSwipe(dx, velocityX, left)) return
             val width = stableRoot.width.coerceAtLeast(1).toFloat()
+            val startTop = top.translationX
             val duration = MiniTransitions.settleDuration(
-                remaining = top.translationX,
+                remaining = startTop,
                 span = width,
                 fullMs = tokens.motion.pageExitMs.toLong(),
                 minMs = tokens.motion.minSettleMs.toLong(),
             )
-            val easing = MiniTransitions.interpolator(tokens.motion.enterEasing)
-            if (underlay != null && underlay.parent === stableRoot) {
-                MiniTransitions.settle(underlay, horizontal = true, target = -width, durationMs = duration, interpolator = easing)
-                MiniTransitions.settle(top, horizontal = true, target = 0f, durationMs = duration, interpolator = easing) {
-                    if (edgeUnderlayView === underlay) clearEdgeUnderlay(returnToCache = true)
-                }
-            } else {
+            if (!MiniTransitions.isEnabled(this) || duration <= 0L || abs(startTop) < 0.5f) {
+                top.translationX = 0f
                 if (underlay != null) clearEdgeUnderlay(returnToCache = true)
-                MiniTransitions.settle(top, horizontal = true, target = 0f, durationMs = duration, interpolator = easing)
+                return
+            }
+            cancelEdgeSettle()
+            var cancelledSettle = false
+            val easing = MiniTransitions.interpolator(tokens.motion.standardEasing)
+            edgeSettleAnimator = android.animation.ValueAnimator.ofFloat(startTop, 0f).apply {
+                this.duration = duration
+                interpolator = easing
+                addUpdateListener { anim ->
+                    val value = anim.animatedValue as Float
+                    if (top.parent === stableRoot) top.translationX = value
+                    if (underlay != null && underlay.parent === stableRoot) {
+                        underlay.translationX = -width + value
+                    }
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: android.animation.Animator) {
+                        cancelledSettle = true
+                    }
+
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        if (edgeSettleAnimator === animation) edgeSettleAnimator = null
+                        if (!cancelledSettle && edgeUnderlayView === underlay) {
+                            clearEdgeUnderlay(returnToCache = true)
+                        }
+                    }
+                })
+                start()
             }
         } else {
             clearEdgeUnderlay(returnToCache = true)
@@ -1103,7 +1163,7 @@ class MainActivity : Activity() {
     }
 
     private fun leaveViewer() {
-        cachedViewerPage = null
+        discardViewerCache()
         cachedActionsPage = null
         if (isExternal) finish()
         else if (previousPage == Page.ALBUMS) restoreAlbumsPage()
@@ -1113,7 +1173,8 @@ class MainActivity : Activity() {
     private fun showAlbums() {
         clearEdgeUnderlay(returnToCache = false)
         cachedAlbumsPage = null
-        cachedViewerPage = null
+        albumsSelectionDirty = false
+        discardViewerCache()
         cachedActionsPage = null
         page = Page.ALBUMS
         mangaViewer = null
@@ -1127,7 +1188,7 @@ class MainActivity : Activity() {
     private fun returnToAlbums() {
         albumActionFolder = null
         pendingFileOp = null
-        cachedViewerPage = null
+        discardViewerCache()
         cachedActionsPage = null
         mangaViewer = null
         viewerUri = null
@@ -1142,7 +1203,7 @@ class MainActivity : Activity() {
 
     private fun returnToViewer(invalidateCache: Boolean) {
         cachedActionsPage = null
-        if (invalidateCache) cachedViewerPage = null
+        if (invalidateCache) discardViewerCache()
         if (page == Page.VIEWER || stableRoot.childCount == 0) {
             replaceContent(buildViewerPage())
             return
@@ -1158,10 +1219,14 @@ class MainActivity : Activity() {
         if (cached != null) {
             MiniTransitions.cancelAndReset(cached)
             replaceContent(cached)
-            replaceAlbumsGrid()
+            if (albumsSelectionDirty) {
+                albumsSelectionDirty = false
+                replaceAlbumsGrid()
+            }
             cached.requestLayout()
             albumGrid?.requestLayout()
         } else {
+            albumsSelectionDirty = false
             replaceContent(buildAlbumsPage())
         }
     }
@@ -1245,12 +1310,15 @@ class MainActivity : Activity() {
 
     private fun animateSlideToActions() {
         if (page == Page.VIEWER) {
+            viewer?.preserveStateOnDetach = true
+            mangaViewer?.preserveStateOnDetach = true
             cachedViewerPage = stableRoot.getChildAt(stableRoot.childCount - 1)
         }
         page = Page.ACTIONS
-        applySystemBars(false)
         val newView = buildActionsPage()
-        animateSlideInFromX(newView)
+        animateSlideInFromX(newView) {
+            if (page == Page.ACTIONS) applySystemBars(false)
+        }
     }
 
     private fun animateSlideToAlbumActions(folder: String) {
@@ -1262,10 +1330,11 @@ class MainActivity : Activity() {
         animateSlideInFromX(newView)
     }
 
-    private fun animateSlideInFromX(newView: View) {
+    private fun animateSlideInFromX(newView: View, onEnd: (() -> Unit)? = null) {
         val old = stableRoot.getChildAt(stableRoot.childCount - 1)
         if (old == null) {
             replaceContent(newView)
+            onEnd?.invoke()
             return
         }
         clearEdgeUnderlay(returnToCache = true)
@@ -1273,6 +1342,7 @@ class MainActivity : Activity() {
         MiniTransitions.pushHorizontal(stableRoot, old, newView, tokens) {
             animating = false
             syncCrownTarget()
+            onEnd?.invoke()
         }
     }
 
@@ -1288,7 +1358,7 @@ class MainActivity : Activity() {
         if (fromPage == Page.ALBUM_ACTIONS && target != Page.ALBUM_ACTIONS) albumActionFolder = null
         if (fromPage == Page.ACTIONS && target != Page.PICK_ALBUM) cachedActionsPage = null
         if (fromPage == Page.VIEWER && target != Page.ACTIONS) {
-            cachedViewerPage = null
+            discardViewerCache()
             cachedActionsPage = null
             mangaViewer = null
             viewerUri = null
@@ -1309,7 +1379,16 @@ class MainActivity : Activity() {
             when (target) {
                 Page.ALBUMS -> cachedAlbumsPage.also { cachedAlbumsPage = null }
                 Page.SETTINGS -> cachedSettingsPage
-                Page.VIEWER -> cachedViewerPage.takeIf { isViewerCacheValid() }.also { cachedViewerPage = null }
+                Page.VIEWER -> {
+                    val candidate = cachedViewerPage
+                    if (candidate != null && isViewerCacheValid()) {
+                        cachedViewerPage = null
+                        candidate
+                    } else {
+                        discardViewerCache()
+                        null
+                    }
+                }
                 Page.ACTIONS -> cachedActionsPage.also { cachedActionsPage = null }
                 else -> null
             }?.also(MiniTransitions::cancelAndReset)
@@ -1325,21 +1404,28 @@ class MainActivity : Activity() {
         val incoming = cachedIncoming ?: when (target) {
             Page.ALBUMS -> buildAlbumsPage(activate = false)
             Page.SETTINGS -> settingsPage(activate = false)
-            Page.VIEWER -> buildViewerPage(activate = false)
+            Page.VIEWER -> buildViewerPage(activate = false, applyBars = false)
             Page.ACTIONS -> buildActionsPage(activate = false)
             else -> buildAlbumsPage(activate = false)
         }
         when (target) {
             Page.ALBUMS -> {
-                applySystemBars(false)
-                replaceAlbumsGrid()
+                if (fromPage != Page.VIEWER) applySystemBars(false)
+                if (albumsSelectionDirty || fromPage == Page.ALBUM_ACTIONS || fromPage == Page.PICK_ALBUM) {
+                    albumsSelectionDirty = false
+                    replaceAlbumsGrid()
+                }
             }
-            Page.SETTINGS, Page.ACTIONS -> applySystemBars(false)
-            Page.VIEWER -> if (reusedViewer) restoreViewerBindings() else applySystemBars(true)
-            else -> applySystemBars(false)
+            Page.SETTINGS, Page.ACTIONS -> if (fromPage != Page.VIEWER) applySystemBars(false)
+            Page.VIEWER -> if (reusedViewer) restoreViewerBindings()
+            else -> if (fromPage != Page.VIEWER) applySystemBars(false)
         }
         MiniTransitions.popHorizontal(stableRoot, current, incoming, dragOffsetX = dragOffsetX, tokens = tokens) {
             animating = false
+            if (page == target) {
+                if (target == Page.VIEWER) applySystemBars(true)
+                else if (fromPage == Page.VIEWER) applySystemBars(false)
+            }
             syncCrownTarget()
         }
         if (target == Page.ALBUMS) {
@@ -1710,8 +1796,24 @@ class MainActivity : Activity() {
             incoming.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             incoming.contentDescription = displayName
             prefetchViewerNeighbors()
-            if (oldPhoto != null) animateViewerTransition(oldPhoto, incoming, direction)
-            else drainViewerSteps()
+            if (oldPhoto != null) {
+                incoming.animate().cancel()
+                incoming.alpha = 1f
+                animateViewerTransition(oldPhoto, incoming, direction)
+            } else {
+                incoming.animate().cancel()
+                if (promoted == null && MiniTransitions.isEnabled(this) && tokens.motion.stateFadeMs > 0) {
+                    incoming.alpha = 0f
+                    incoming.animate()
+                        .alpha(1f)
+                        .setDuration(tokens.motion.stateFadeMs.toLong())
+                        .setInterpolator(MiniTransitions.interpolator(tokens.motion.standardEasing))
+                        .start()
+                } else {
+                    incoming.alpha = 1f
+                }
+                drainViewerSteps()
+            }
         }
         fun decodeForeground() {
             imageLoadFuture = imageIo.submit {
@@ -1801,6 +1903,7 @@ class MainActivity : Activity() {
         }.apply {
             layoutManager = manager
             overScrollMode = View.OVER_SCROLL_NEVER
+            itemAnimator = AlbumItemAnimator(tokens.motion)
             manager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int =
                     if (albumAdapter?.isEmpty == true) manager.spanCount else 1
@@ -1825,7 +1928,25 @@ class MainActivity : Activity() {
 
     private inner class AlbumAdapter : RecyclerView.Adapter<AlbumAdapter.Holder>() {
         private var items: List<Pair<String, List<Pic>>> = emptyList()
+        private var lastEmptyKey: Int = -1
         val isEmpty get() = items.isEmpty()
+
+        private fun currentEmptyKey(): Int = when {
+            !isEmpty -> 0
+            permissionDenied -> 1
+            scanning -> 2
+            albums.isNotEmpty() -> 3
+            else -> 4
+        }
+
+        fun refreshEmptyStatusIfChanged() {
+            if (!isEmpty) return
+            val nextKey = currentEmptyKey()
+            if (nextKey != lastEmptyKey) {
+                lastEmptyKey = nextKey
+                notifyItemChanged(0)
+            }
+        }
 
         inner class Holder(val host: FrameLayout) : RecyclerView.ViewHolder(host) {
             val card = ui.mediaCard().also {
@@ -1839,6 +1960,7 @@ class MainActivity : Activity() {
 
         fun submitList(next: List<Pair<String, List<Pic>>>) {
             val previous = items
+            val prevEmptyKey = lastEmptyKey
             val oldCount = max(1, previous.size)
             val newCount = max(1, next.size)
             val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
@@ -1854,8 +1976,10 @@ class MainActivity : Activity() {
                 }
             })
             items = next
+            val nextEmptyKey = currentEmptyKey()
+            lastEmptyKey = nextEmptyKey
             diff.dispatchUpdatesTo(this)
-            if (items.isEmpty()) notifyItemChanged(0)
+            if (items.isEmpty() && prevEmptyKey != nextEmptyKey) notifyItemChanged(0)
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder =
@@ -1968,8 +2092,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildActionsPage(activate: Boolean = true): View {
-        if (activate) page = Page.ACTIONS
+    private fun photoActionItems(): List<MiniAction> {
         val actions = mutableListOf(PhotoAction.COPY, PhotoAction.MOVE)
         if (mangaViewer == null) actions += PhotoAction.ROTATE
         if (!isExternal) actions += PhotoAction.SET_COVER
@@ -1978,12 +2101,17 @@ class MainActivity : Activity() {
             else if (photoVisibilityTarget(pic, hide = false) != null) actions += PhotoAction.PUBLISH
         }
         actions += PhotoAction.DELETE
+        return actions.map { action ->
+            val style = if (action == PhotoAction.DELETE) MiniButtonStyle.DANGER else MiniButtonStyle.SECONDARY
+            MiniAction(getString(action.labelRes), style) { runAction(action) }
+        }
+    }
+
+    private fun buildActionsPage(activate: Boolean = true): View {
+        if (activate) page = Page.ACTIONS
         return actionButtonsPage(
             title = currentPhotoTitle(),
-            actions = actions.map { action ->
-                val style = if (action == PhotoAction.DELETE) MiniButtonStyle.DANGER else MiniButtonStyle.SECONDARY
-                MiniAction(getString(action.labelRes), style) { runAction(action) }
-            },
+            actions = photoActionItems(),
         )
     }
 
@@ -1994,6 +2122,7 @@ class MainActivity : Activity() {
             leadingAction = backButton(),
         )
         actionsScroll = scaffold.scroll
+        actionsBody = scaffold.body
         return scaffold.page
     }
 
@@ -2188,9 +2317,23 @@ class MainActivity : Activity() {
             setImageDrawable(getDrawable(iconRes))
             imageTintList = ColorStateList.valueOf(0xFFF1F4F7.toInt())
             backgroundTintList = null
+            val focusStroke = dp(2).coerceAtLeast(1)
+            val focusState = ColorStateList(
+                arrayOf(
+                    intArrayOf(-android.R.attr.state_enabled),
+                    intArrayOf(android.R.attr.state_focused),
+                    intArrayOf(),
+                ),
+                intArrayOf(Color.TRANSPARENT, tokens.colors.focus, Color.TRANSPARENT),
+            )
+            val content = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(focusStroke, focusState)
+            }
             background = RippleDrawable(
                 ColorStateList.valueOf(0x33FFFFFF),
-                null,
+                content,
                 GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(Color.WHITE)
@@ -2291,7 +2434,7 @@ class MainActivity : Activity() {
             bar.animate()
                 .alpha(1f)
                 .setDuration(fadeMs)
-                .setInterpolator(MiniTransitions.interpolator(tokens.motion.enterEasing))
+                .setInterpolator(MiniTransitions.interpolator(tokens.motion.standardEasing))
                 .withEndAction(null)
                 .start()
         } else {
@@ -2313,7 +2456,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildViewerPage(activate: Boolean = true): View {
+    private fun buildViewerPage(activate: Boolean = true, applyBars: Boolean = true): View {
         clearViewerPrefetch()
         cancelViewerTransition()
         viewerHost = null
@@ -2325,10 +2468,10 @@ class MainActivity : Activity() {
         queuedViewerSteps = 0
         lastPageDirection = 1
         crownPages.reset()
-        if (mangaMode && !isExternal) return buildMangaViewerPage(activate = activate)
+        if (mangaMode && !isExternal) return buildMangaViewerPage(activate = activate, applyBars = applyBars)
         mangaViewer = null
         if (activate) page = Page.VIEWER
-        applySystemBars(true)
+        if (applyBars) applySystemBars(true)
         val host = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         viewerHost = host
         val photo = newViewerPhoto()
@@ -2392,9 +2535,9 @@ class MainActivity : Activity() {
         detailRequestHandler.postDelayed(task, 90L)
     }
 
-    private fun buildMangaViewerPage(activate: Boolean = true): View {
+    private fun buildMangaViewerPage(activate: Boolean = true, applyBars: Boolean = true): View {
         if (activate) page = Page.VIEWER
-        applySystemBars(true)
+        if (applyBars) applySystemBars(true)
         val host = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         viewerHost = host
         val pages = naturalImageOrder(viewerPics)
@@ -2441,7 +2584,7 @@ class MainActivity : Activity() {
     }
 
     private fun showExternal(uri: Uri) {
-        cachedViewerPage = null
+        discardViewerCache()
         cachedActionsPage = null
         previousPage = Page.ALBUMS
         viewerOverlayVisible = false
@@ -2457,14 +2600,16 @@ class MainActivity : Activity() {
             if (from == Page.ALBUMS && page == Page.ALBUMS) cachedAlbumsPage = current
             else if (from == Page.SETTINGS && page == Page.SETTINGS) cachedSettingsPage = current
         }
-        cachedViewerPage = null
+        discardViewerCache()
         cachedActionsPage = null
         previousPage = from
         viewerOverlayVisible = false
         viewerPics = list
         viewerIndex = index
         rotation = 0f
-        animateSlideInFromX(buildViewerPage())
+        animateSlideInFromX(buildViewerPage(applyBars = false)) {
+            if (page == Page.VIEWER) applySystemBars(true)
+        }
     }
 
     private fun showPhotoView() {
@@ -2487,14 +2632,76 @@ class MainActivity : Activity() {
 
     private fun rebuildAlbumPicker() {
         if (page != Page.PICK_ALBUM) return
-        replaceContent(buildAlbumPickerPage())
+        val body = pickerBody ?: run {
+            replaceContent(buildAlbumPickerPage())
+            return
+        }
+        val currentFolder = viewerPics.getOrNull(viewerIndex)?.folder
+        val destinations = albums.filterKeys { pendingFileOp != PhotoAction.MOVE || it != currentFolder }
+        if (destinations.isEmpty()) {
+            body.removeAllViews()
+            pickerRows.clear()
+            val empty = pickerEmptyView ?: ui.status(MiniStatus.EMPTY, getString(R.string.no_destination_albums))
+                .also { pickerEmptyView = it }
+            body.addView(empty)
+            return
+        }
+        pickerEmptyView?.let { if (it.parent === body) body.removeView(it) }
+        val stale = pickerRows.keys.filter { it !in destinations.keys }
+        stale.forEach { folder ->
+            pickerRows.remove(folder)?.let { if (it.parent === body) body.removeView(it) }
+        }
+        var insertIndex = 0
+        for ((folder, photos) in destinations) {
+            val row = pickerRows[folder] ?: pickerAlbumRow(folder, photos).also { pickerRows[folder] = it }
+            if (row.parent !== body) {
+                body.addView(row, insertIndex)
+            } else if (body.indexOfChild(row) != insertIndex) {
+                body.removeView(row)
+                body.addView(row, insertIndex)
+            }
+            insertIndex++
+        }
     }
 
     private fun rebuildAlbumSelection() {
         if (page != Page.SELECT_ALBUMS) return
-        val y = selectScroll?.scrollY ?: 0
-        replaceContent(buildAlbumSelectionPage())
-        selectScroll?.let { scroll -> scroll.post { scroll.scrollTo(0, y) } }
+        val body = selectBody ?: run {
+            replaceContent(buildAlbumSelectionPage())
+            return
+        }
+        val currentSel = homeSelectedFolders().toMutableSet()
+        if (albums.isEmpty()) {
+            body.removeAllViews()
+            selectRows.clear()
+            val empty = selectEmptyView ?: ui.status(MiniStatus.EMPTY, getString(R.string.no_albums))
+                .also { selectEmptyView = it }
+            body.addView(empty)
+            return
+        }
+        selectEmptyView?.let { if (it.parent === body) body.removeView(it) }
+        val stale = selectRows.keys.filter { it !in albums.keys }
+        stale.forEach { folder ->
+            selectRows.remove(folder)?.let { if (it.parent === body) body.removeView(it) }
+        }
+        var insertIndex = 0
+        for (folder in albums.keys) {
+            val existing = selectRows[folder]
+            val row = if (existing != null) {
+                existing.setTitle(albumName(folder))
+                existing.isChecked = folder in currentSel
+                existing
+            } else {
+                createAlbumSelectionRow(folder, currentSel).also { selectRows[folder] = it }
+            }
+            if (row.parent !== body) {
+                body.addView(row, insertIndex)
+            } else if (body.indexOfChild(row) != insertIndex) {
+                body.removeView(row)
+                body.addView(row, insertIndex)
+            }
+            insertIndex++
+        }
     }
 
     private fun buildAlbumPickerPage(): View {
@@ -2505,24 +2712,36 @@ class MainActivity : Activity() {
             leadingAction = backButton(),
         )
         pickerScroll = scaffold.scroll
+        pickerBody = scaffold.body
+        pickerRows.clear()
+        pickerEmptyView = null
         val destinations = albums.filterKeys { pendingFileOp != PhotoAction.MOVE || it != currentFolder }
         if (destinations.isEmpty()) {
-            scaffold.body.addView(ui.status(MiniStatus.EMPTY, getString(R.string.no_destination_albums)))
+            val empty = ui.status(MiniStatus.EMPTY, getString(R.string.no_destination_albums))
+            pickerEmptyView = empty
+            scaffold.body.addView(empty)
         } else {
-            destinations.forEach { (folder, photos) -> scaffold.body.addView(pickerAlbumRow(folder, photos)) }
+            destinations.forEach { (folder, photos) ->
+                val row = pickerAlbumRow(folder, photos)
+                pickerRows[folder] = row
+                scaffold.body.addView(row)
+            }
         }
         return scaffold.page
     }
 
     private fun pickerAlbumRow(folder: String, photos: List<Pic>): View {
         val size = dp(36)
+        val placeholderColor = tokens.colors.outline
         val thumbnail = ImageView(this@MainActivity).apply {
             layoutParams = ViewGroup.LayoutParams(size, size)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(tokens.colors.outline)
+            setBackgroundColor(placeholderColor)
         }
-        loadCover(coverPath(folder, photos)) { thumbnail.setImageDrawable(it) }
+        loadCover(coverPath(folder, photos)) { drawable, fromCache ->
+            thumbnail.setImageDrawable(wrapCoverTransition(placeholderColor, drawable, fromCache))
+        }
         return ui.itemRow(title = albumName(folder), leading = thumbnail) { executeFileOp(folder) }
     }
 
@@ -2604,6 +2823,16 @@ class MainActivity : Activity() {
         animateSlideInFromX(buildAlbumSelectionPage())
     }
 
+    private fun createAlbumSelectionRow(folder: String, currentSel: MutableSet<String>): MotionSwitchRow =
+        MotionSwitchRow(this, tokens, albumName(folder), folder in currentSel) { checked ->
+            val updated = homeSelectedFolders().toMutableSet()
+            if (checked) updated.add(folder) else updated.remove(folder)
+            currentSel.clear()
+            currentSel.addAll(updated)
+            prefs.edit().putString(HOME_SEL_KEY, JSONArray(updated.toList()).toString()).apply()
+            albumsSelectionDirty = true
+        }
+
     private fun buildAlbumSelectionPage(): View {
         page = Page.SELECT_ALBUMS
         val currentSel = homeSelectedFolders().toMutableSet()
@@ -2612,13 +2841,18 @@ class MainActivity : Activity() {
             leadingAction = backButton(),
         )
         selectScroll = scaffold.scroll
-        if (albums.isEmpty()) scaffold.body.addView(ui.status(MiniStatus.EMPTY, getString(R.string.no_albums)))
+        selectBody = scaffold.body
+        selectRows.clear()
+        selectEmptyView = null
+        if (albums.isEmpty()) {
+            val empty = ui.status(MiniStatus.EMPTY, getString(R.string.no_albums))
+            selectEmptyView = empty
+            scaffold.body.addView(empty)
+        }
         for (folder in albums.keys) {
-            scaffold.body.addView(ui.switchRow(albumName(folder), folder in currentSel) { checked ->
-                if (checked) currentSel.add(folder) else currentSel.remove(folder)
-                prefs.edit().putString(HOME_SEL_KEY, JSONArray(currentSel.toList()).toString()).apply()
-                replaceAlbumsGrid()
-            })
+            val row = createAlbumSelectionRow(folder, currentSel)
+            selectRows[folder] = row
+            scaffold.body.addView(row)
         }
         return scaffold.page
     }
@@ -2769,7 +3003,22 @@ class MainActivity : Activity() {
                 mangaViewer != null || nextIndex == null -> returnToAlbums()
                 returnFromActions -> returnToViewer(invalidateCache = true)
                 page == Page.VIEWER && selected -> replaceContent(buildViewerPage())
-                page == Page.ACTIONS && selected -> replaceContent(buildActionsPage())
+                page == Page.ACTIONS && selected -> {
+                    val body = actionsBody
+                    if (body != null) {
+                        body.removeAllViews()
+                        photoActionItems().forEach { action ->
+                            body.addView(
+                                ui.button(action.label, action.style, action.useGradient, action.onClick).apply {
+                                    isEnabled = action.enabled
+                                },
+                                LinearLayout.LayoutParams(-1, -2),
+                            )
+                        }
+                    } else {
+                        replaceContent(buildActionsPage())
+                    }
+                }
             }
         }
     }
@@ -2875,26 +3124,37 @@ class MainActivity : Activity() {
         }
         card.bind(title, ColorDrawable(tokens.colors.outline), open)
         card.setOnLongClickListener(longPress)
-        loadCover(coverPath(folder, photos)) { image ->
+        val placeholderColor = tokens.colors.outline
+        loadCover(coverPath(folder, photos)) { image, fromCache ->
             if (holder.boundFolder == folder) {
-                card.bind(title, image, open)
+                card.bind(title, wrapCoverTransition(placeholderColor, image, fromCache), open)
                 card.setOnLongClickListener(longPress)
             }
         }
     }
 
-    private fun loadCover(path: String?, show: (Drawable) -> Unit) {
+    private fun wrapCoverTransition(placeholderColor: Int, image: Drawable, fromCache: Boolean): Drawable {
+        if (fromCache || !MiniTransitions.isEnabled(this) || tokens.motion.stateFadeMs <= 0) return image
+        return android.graphics.drawable.TransitionDrawable(
+            arrayOf(ColorDrawable(placeholderColor), image)
+        ).apply {
+            isCrossFadeEnabled = true
+            startTransition(tokens.motion.stateFadeMs)
+        }
+    }
+
+    private fun loadCover(path: String?, show: (Drawable, Boolean) -> Unit) {
         if (path == null) return
         val cached = coverCache.get(path)
         if (cached != null) {
-            show(BitmapDrawable(resources, cached))
+            show(BitmapDrawable(resources, cached), true)
             return
         }
         coverIo.execute {
             val bitmap = decoderHelper.decodeCoverBitmap(path, 180, 180) ?: return@execute
             coverCache.put(path, bitmap)
             runOnUiThread {
-                if (!isFinishing && !isDestroyed) show(BitmapDrawable(resources, bitmap))
+                if (!isFinishing && !isDestroyed) show(BitmapDrawable(resources, bitmap), false)
             }
         }
     }
@@ -2903,7 +3163,7 @@ class MainActivity : Activity() {
         ui.row(title, subtitle, onClick = action)
 
     private fun switchCard(title: String, checked: Boolean, change: (Boolean) -> Unit): View =
-        ui.switchRow(title, checked, change)
+        MotionSwitchRow(this, tokens, title, checked, change)
 
     private fun crownSensitivityControl(): View = ui.seekRow(
         getString(R.string.crown_sensitivity), 0..19,
@@ -2929,6 +3189,8 @@ class MainActivity : Activity() {
             syncApplicationNightMode(mode)
             if (wasDark != dark) {
                 recreate()
+                @Suppress("DEPRECATION")
+                overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
             }
         }
     }
@@ -3030,8 +3292,15 @@ class MainActivity : Activity() {
         crownDispatcher.target = null
         cachedSettingsPage = null
         cachedAlbumsPage = null
-        cachedViewerPage = null
+        discardViewerCache()
         cachedActionsPage = null
+        selectBody = null
+        selectRows.clear()
+        selectEmptyView = null
+        pickerBody = null
+        pickerRows.clear()
+        pickerEmptyView = null
+        actionsBody = null
         crownPages.reset()
         viewer?.setPlaybackActive(false)
         io.shutdownNow()

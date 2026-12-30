@@ -695,6 +695,8 @@ class ViewerRegressionTest {
         await { field("page") == Page.VIEWER && field("animating") == false }
         main {
             assertSame(original, photo())
+            assertTrue(photo().hasImage())
+            assertNotNull(PhotoView::class.java.getDeclaredField("onSingleTap").apply { isAccessible = true }.get(photo()))
             assertEquals(2f, scaleField.getFloat(photo()), 0.001f)
         }
     }
@@ -764,12 +766,12 @@ class ViewerRegressionTest {
             albums[pics.first().folder] = pics.toMutableList()
             prefs.edit().remove("home_sel").apply()
             val selection = invoke("buildAlbumSelectionPage") as View
-            val toggle = findView(selection) { it is mini.ui.MiniSwitchRow } as mini.ui.MiniSwitchRow
+            val toggle = findView(selection) { it is MotionSwitchRow } as MotionSwitchRow
             assertTrue(toggle.isChecked)
             toggle.performClick()
             assertFalse(toggle.isChecked)
             val rebuilt = invoke("buildAlbumSelectionPage") as View
-            assertFalse((findView(rebuilt) { it is mini.ui.MiniSwitchRow } as mini.ui.MiniSwitchRow).isChecked)
+            assertFalse((findView(rebuilt) { it is MotionSwitchRow } as MotionSwitchRow).isChecked)
             invoke("showAlbums")
         }
         await {
@@ -777,8 +779,96 @@ class ViewerRegressionTest {
             val manager = grid.layoutManager as androidx.recyclerview.widget.GridLayoutManager
             grid.width > 0 && grid.adapter?.itemCount == 1 &&
                 manager.spanSizeLookup.getSpanSize(0) == manager.spanCount &&
-                findView(grid) { it is android.widget.TextView && it.text == activity.getString(R.string.no_albums) } != null
+                findView(grid) { it is android.widget.TextView && it.text == activity.getString(R.string.no_home_albums) } != null
         }
+    }
+
+    @Test fun rebuildAlbumSelectionPreservesExistingSwitchInstances() {
+        val folder = pics.first().folder
+        main {
+            val albums = activityAlbums()
+            albums.clear()
+            albums[folder] = pics.toMutableList()
+            prefs.edit().remove("home_sel").apply()
+            val root = field("stableRoot") as android.view.ViewGroup
+            val selection = invoke("buildAlbumSelectionPage") as View
+            root.removeAllViews()
+            root.addView(selection)
+            val before = findView(selection) { it is MotionSwitchRow } as MotionSwitchRow
+            invoke("rebuildAlbumSelection")
+            val after = findView(selection) { it is MotionSwitchRow } as MotionSwitchRow
+            assertSame(before, after)
+            assertEquals(android.widget.Switch::class.java.name,
+                android.view.accessibility.AccessibilityNodeInfo.obtain().also { info ->
+                    after.onInitializeAccessibilityNodeInfo(info)
+                }.className?.toString())
+        }
+    }
+
+    @Test fun albumSelectionToggleDefersGridDiffUntilReturn() {
+        val folder = pics.first().folder
+        main {
+            val albums = activityAlbums()
+            albums.clear()
+            albums[folder] = pics.toMutableList()
+            prefs.edit().remove("home_sel").apply()
+            invoke("showAlbums")
+        }
+        val showSel = MainActivity::class.java.getDeclaredMethod("showAlbumSelection", Page::class.java)
+            .apply { isAccessible = true }
+        main { showSel.invoke(activity, Page.ALBUMS) }
+        await { field("page") == Page.SELECT_ALBUMS && field("animating") == false }
+        main {
+            val root = field("stableRoot") as android.view.ViewGroup
+            val toggle = findView(root) { it is MotionSwitchRow } as MotionSwitchRow
+            assertTrue(toggle.isChecked)
+            toggle.performClick()
+            assertFalse(toggle.isChecked)
+            assertTrue(field("albumsSelectionDirty") as Boolean)
+            activity.onBackPressed()
+        }
+        await { field("page") == Page.ALBUMS && field("animating") == false }
+        main {
+            assertFalse(field("albumsSelectionDirty") as Boolean)
+            val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
+            assertEquals(1, grid.adapter?.itemCount)
+            assertTrue((grid.adapter as? Any) != null)
+        }
+    }
+
+    @Test fun albumGridItemAnimatorUsesMotionTokens() {
+        main { invoke("showAlbums") }
+        main {
+            val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
+            val animator = grid.itemAnimator
+            assertTrue(animator is AlbumItemAnimator)
+            val expected = mini.ui.MiniTokens.Dark.motion.stateFadeMs.toLong()
+            assertEquals(expected, animator!!.addDuration)
+            assertEquals(expected, animator.removeDuration)
+            assertEquals(expected, animator.moveDuration)
+            assertEquals(expected, animator.changeDuration)
+        }
+    }
+
+    @Test fun cancelledEdgeBackAnimatesBothLayersInSync() {
+        main { invoke("showAlbums") }
+        main { invoke("animateSlideToSettings") }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        val height = main { root.height.toFloat() }
+        val down = SystemClock.uptimeMillis()
+        fun send(action: Int, x: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, height * .5f, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { root.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        main {
+            send(MotionEvent.ACTION_DOWN, 3f)
+            send(MotionEvent.ACTION_MOVE, dp(24f))
+        }
+        await { root.childCount == 2 && field("edgeUnderlayView") != null }
+        main { send(MotionEvent.ACTION_UP, dp(24f)) }
+        await { field("edgeSettleAnimator") == null && root.childCount == 1 && root.getChildAt(0).translationX == 0f }
     }
 
     @Test fun galleryKeepsTwoRenderedColumnsAfterReturningFromSettings() {
