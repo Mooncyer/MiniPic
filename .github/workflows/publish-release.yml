@@ -1,0 +1,106 @@
+name: Publish GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Existing Git tag and draft release tag (for example 0.2.0)
+        required: true
+        type: string
+      release_title:
+        description: Release title (for example MiniPic v0.2.0)
+        required: true
+        type: string
+      source_run_id:
+        description: Build Signed Release APK workflow run ID
+        required: true
+        type: string
+      artifact_name:
+        description: Artifact name containing signed APKs and SHA256SUMS.txt
+        required: false
+        default: MiniPic-main-signed-release
+        type: string
+      make_latest:
+        description: Mark release as latest
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-release-${{ inputs.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Upload signed assets and publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Verify draft release, download artifact, upload assets, and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ inputs.tag_name }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          MAKE_LATEST: ${{ inputs.make_latest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid tag_name: $TAG_NAME"
+            exit 1
+          fi
+          if [[ ! "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid source_run_id: $SOURCE_RUN_ID"
+            exit 1
+          fi
+
+          is_draft="$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft')"
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::Expected draft release for tag $TAG_NAME (isDraft=$is_draft)"
+            exit 1
+          fi
+
+          WORK="${RUNNER_TEMP}/minipic-publish"
+          DL="$WORK/download"
+          OUT="$WORK/assets"
+          rm -rf "$WORK"
+          mkdir -p "$DL" "$OUT"
+
+          gh release view "$TAG_NAME" --json body --jq '.body' > "$OUT/RELEASE_NOTES.md"
+          if [ ! -s "$OUT/RELEASE_NOTES.md" ]; then
+            echo "::error::Draft release body is empty"
+            exit 1
+          fi
+
+          gh run download "$SOURCE_RUN_ID" -n "$ARTIFACT_NAME" -D "$DL"
+          (cd "$DL" && sha256sum -c SHA256SUMS.txt)
+
+          for abi in universal arm64-v8a armeabi-v7a; do
+            cp "$DL/app-${abi}-release.apk" "$OUT/MiniPic-v${TAG_NAME}-${abi}-release.apk"
+          done
+          (cd "$OUT" && sha256sum \
+            "MiniPic-v${TAG_NAME}-arm64-v8a-release.apk" \
+            "MiniPic-v${TAG_NAME}-armeabi-v7a-release.apk" \
+            "MiniPic-v${TAG_NAME}-universal-release.apk" > SHA256SUMS.txt)
+          (cd "$OUT" && sha256sum -c SHA256SUMS.txt)
+          cat "$OUT/SHA256SUMS.txt"
+
+          gh release upload "$TAG_NAME" --clobber \
+            "$OUT/MiniPic-v${TAG_NAME}-universal-release.apk" \
+            "$OUT/MiniPic-v${TAG_NAME}-arm64-v8a-release.apk" \
+            "$OUT/MiniPic-v${TAG_NAME}-armeabi-v7a-release.apk" \
+            "$OUT/SHA256SUMS.txt" \
+            "$OUT/RELEASE_NOTES.md"
+
+          if [ "$MAKE_LATEST" = "true" ]; then
+            gh release edit "$TAG_NAME" --title "$RELEASE_TITLE" --draft=false --latest
+          else
+            gh release edit "$TAG_NAME" --title "$RELEASE_TITLE" --draft=false --latest=false
+          fi
