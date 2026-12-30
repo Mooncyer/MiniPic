@@ -1,6 +1,6 @@
 # MiniPic 开发状态
 
-当前版本为 **0.2.0-Beta（versionCode 15）**，升级至 MiniUI 0.2.0-Beta 与 AGP 9.5.3 / Gradle 9.9.4 / Kotlin 2.5.0 / compileSdk 36，完成深色模式系统适配、滑动惯性/冷邻图跟手优化、全路径水平推拉与实时边缘视差转场、全应用动画一致性统一（`MotionSwitchRow`、`AlbumItemAnimator`、曲线/时长与系统栏时机统一、`PhotoView`/`MangaView` 离屏保留与冷图/封面淡入）、API 33+ 预测性返回、主页设置入口、看图浮层工具栏、缩放双击复位、`.nomedia` 过滤与漫画断点续读。
+当前版本为 **0.2.0-Beta（versionCode 16）**，升级至 MiniUI 0.2.0-Beta 与 AGP 9.5.3 / Gradle 9.9.4 / Kotlin 2.5.0 / compileSdk 36，完成深色模式系统适配、滑动惯性/冷邻图跟手优化、全路径水平推拉与实时边缘视差转场、全应用动画一致性统一（`MotionSwitchRow`、`AlbumItemAnimator`、曲线/时长与系统栏时机统一、`PhotoView`/`MangaView` 离屏保留与冷图/封面淡入）、API 33+ 预测性返回、主页设置入口、看图浮层工具栏、缩放双击复位、`.nomedia` 过滤与漫画断点续读。
 工程目录：仓库中的 `android/`。
 
 ## 项目定位
@@ -20,14 +20,14 @@ MiniPic 是面向 Android 手表、优先适配 OPPO Watch OWW211 的原生图�
 ### 0.2.0-Beta
 
 - **MiniUI 与工具链升级**：离线包升级至 `MiniUI 0.2.0-Beta`（SHA-256 校验，修复 `popHorizontal()`/`swapContent()` 的 `exitEasing` 误用与打断 Z 序问题）；升级 AGP `9.5.3`（内置 Kotlin `2.5.0`）、Gradle `9.9.4`、`compileSdk 36`、RecyclerView `1.4.0`、ExifInterface `1.4.2` 及 CI SDK 36 / Actions 最新版本；迁移至 `MiniDragFrame`、`MiniTransitions`、`ui.radioGroup()`、`ui.dialog()`、`ui.textField()`、`ui.scrollPage()`、`ui.actionPage()`、`ui.itemRow()` 与 `ui.sectionHeader()`。
-- **全应用动画一致性统一（`versionCode 15`）**：新增 `MotionSwitchRow.kt`（由 `tokens.motion.stateFadeMs` 与 `standardEasing` 驱动滑块位移与 `ArgbEvaluator` 颜色过渡，保留 `Switch` 无障碍语义，消除不同页面及 ROM 上的瞬跳差异）；`SELECT_ALBUMS` 开关延迟 `replaceAlbumsGrid()` 至返回 `ALBUMS` 时执行，`rebuildAlbumSelection()` / `rebuildAlbumPicker()` 与 `ACTIONS` 可见性刷新改为原地差量更新；移除 `prewarmSettingsPage()` 的离线 `measure()`/`layout()`；修复 `PhotoView`/`MangaView` 在 `VIEWER → ACTIONS` 离屏时清空位图与回调导致复用失效的 Bug（新增 `preserveStateOnDetach`、`release()` 与 `resumeLoads()`）；双击复位改用 `enterEasing` + 比例时长；顶栏浮层淡入/淡出统一为 `standardEasing`，边缘取消回弹改为单 `ValueAnimator` + `standardEasing` 同步驱动两层；新增 `AlbumItemAnimator.kt` 对齐 `stateFadeMs` + `standardEasing` 并消除空态重复刷新；延迟沉浸系统栏切换至推拉转场结束；补充冷图首帧与冷封面（`TransitionDrawable`）轻量淡入、`viewerOverlayIcon()` 焦点描边与主题 `recreate()` 淡入淡出过渡。
+- **全应用动画一致性统一（`versionCode 15–16`）**：新增 `MotionSwitchRow.kt`（由 `tokens.motion.stateFadeMs` 与 `standardEasing` 驱动滑块位移与 `ArgbEvaluator` 颜色过渡，保留 `Switch` 无障碍语义，消除不同页面及 ROM 上的瞬跳差异）；**`versionCode 16` 修复**：`MotionSwitchRow.animateTo()` 改用 `trackView.width > 0 && trackView.height > 0` 替代 `isLaidOut`，避免 `cachedSettingsPage` 离屏分离（AOSP 清除 `PFLAG3_IS_LAID_OUT`）再挂载后开关失去动画而瞬跳；`SELECT_ALBUMS` 开关延迟 `replaceAlbumsGrid()` 至返回 `ALBUMS` 时执行，`rebuildAlbumSelection()` / `rebuildAlbumPicker()` 与 `ACTIONS` 可见性刷新改为原地差量更新；移除 `prewarmSettingsPage()` 的离线 `measure()`/`layout()`；修复 `PhotoView`/`MangaView` 在 `VIEWER → ACTIONS` 离屏时清空位图与回调导致复用失效的 Bug（新增 `preserveStateOnDetach`、`release()` 与 `resumeLoads()`）；双击复位改用 `enterEasing` + 比例时长；顶栏浮层淡入/淡出统一为 `standardEasing`，边缘取消回弹改为单 `ValueAnimator` + `standardEasing` 同步驱动两层；新增 `AlbumItemAnimator.kt` 对齐 `stateFadeMs` + `standardEasing` 并消除空态重复刷新；延迟沉浸系统栏切换至推拉转场结束；补充冷图首帧与冷封面（`TransitionDrawable`）轻量淡入、`viewerOverlayIcon()` 焦点描边与主题 `recreate()` 淡入淡出过渡。
 - **深色模式系统适配**：外观模式重写为 `ThemeMode`（`DARK` / `LIGHT` / `SYSTEM`，默认深色），设置页采用标准 `ui.radioGroup()` 控件；拆分 Day/Night `AppTheme` 资源对并在 API 29+ 声明 `android:forceDarkAllowed="false"`，API 31+ 同步 `UiModeManager.setApplicationNightMode()`。
 - **滑动手感、转场与手势优化**：`animateViewerOffset()`、`bounceViewerDrag()` 与 `animateSlideOutToRight()` 改用起步更快的 `tokens.motion.enterEasing` 并移除硬编码时长，修复 `animateSlideOutToRight()` 空视图漏调回调；`PhotoView`/`MangaView` 注入宿主 `tokens.motion`；全路径页面跳转统一接入 `pushHorizontal()`/`popHorizontal()` 与实时左边缘拖拽视差；修复从首页空态进入 `SELECT_ALBUMS` 返回误跳 `SETTINGS` 的问题；接入 API 33+ `OnBackInvokedCallback` 预测性返回；`displayPhotoDrag()` 保持冷邻图跟手，`PhotoSwipe`/`GestureFrameLayout` 支持速度轻甩与反向取消，`PhotoView` 支持 `OverScroller` 惯性平移，右滑手势升级为全屏可触发（看图/漫画页受 `isAtRightEdge()` 门控）。
 - **设置入口与 UX 改进**：主页右上角新增 `ic_settings` 设置按钮，并将退出点击限定在标题文字本身；子页面补齐 `ic_back` 返回按钮与上下文标题；操作页将危险「删除」按钮后置至底部；权限拒绝态与主页筛选空态增加引导按钮；设置页按分组展示并补充 `.nomedia` 说明；新增无描边输入校验弹窗（原位 `input.error` 提示）；看图/漫画页新增单击切换的极简顶部浮层工具栏（返回、页码与更多操作）。
 - **缩放双击复位**：`ZoomGestureHelper` 通过 `touchSlop` 区分纯双击与双击上下滑动缩放，`PhotoView` 与 `MangaView` 均支持纯双击平滑对数插值复位至 `1f` 并居中归零偏移。
 - **`.nomedia` 过滤**：`GalleryScanner` 递归扫描与 `GalleryCache` 加载在关闭「扫描隐藏文件」时跳过含 `.nomedia` 文件的目录及子树（大小写不敏感，不影响同名目录），开启时照常扫描。
 - **漫画断点续读**：新增 `MangaProgress.kt` 按相册持久化 `(pagePath, pageIndex, pageOffsetRatio)`，翻页、滚动停止、暂停、退出与重建时保存，打开时自动恢复，并在相册重命名/移动/删除与单图隐藏/公开时同步迁移或清理。
-- **CI 与测试**：`build-release-apk.yml` 支持 `*-beta` / `*-Beta` 自动签名构建；新增 `MangaProgressTest` 与 `.nomedia`、速度/边缘滑动、冷邻图跟手、双击复位、设置入口、浮层、实时视差取消、`SELECT_ALBUMS` 返回源页、`ACTIONS → VIEWER` 状态与位图保留、`MotionSwitchRow` 原地更新与延迟刷新、`AlbumItemAnimator` 参数及空视图回调保护测试。
+- **CI 与测试**：`build-release-apk.yml` 支持 `*-beta` / `*-Beta` 自动签名构建；新增 `MangaProgressTest` 与 `.nomedia`、速度/边缘滑动、冷邻图跟手、双击复位、设置入口、浮层、实时视差取消、`SELECT_ALBUMS` 返回源页、`ACTIONS → VIEWER` 状态与位图保留、`MotionSwitchRow` 原地更新、离屏重挂仍保持动画与延迟刷新、`AlbumItemAnimator` 参数及空视图回调保护测试。
 
 ### 0.1.2
 

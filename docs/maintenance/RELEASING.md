@@ -1,6 +1,6 @@
 # MiniPic 发布与签名流程
 
-当前发布目标为 **0.2.0-Beta（versionCode 15，分支 `0.2.0-Beta`）**。下方旧版本的产物及覆盖安装记录仅作历史参考。
+当前发布目标为 **0.2.0-Beta（versionCode 16，分支 `0.2.0-Beta`）**。下方旧版本的产物及覆盖安装记录仅作历史参考。
 
 ## 仓库外签名配置（本地）
 
@@ -61,7 +61,7 @@ cd android
   android/app/build/outputs/apk/release/app-universal-release.apk
 ```
 
-确认 `applicationId` 为 `mini.pic`、`versionCode` 为 `15`、`versionName` 为 `0.2.0-Beta`，并核对发布证书 SHA-256（证书指纹仅在受保护的发布记录中比对，不写入仓库文档）。
+确认 `applicationId` 为 `mini.pic`、`versionCode` 为 `16`、`versionName` 为 `0.2.0-Beta`，并核对发布证书 SHA-256（证书指纹仅在受保护的发布记录中比对，不写入仓库文档）。
 
 ## 密钥维护
 

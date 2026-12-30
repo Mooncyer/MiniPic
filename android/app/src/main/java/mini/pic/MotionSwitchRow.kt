@@ -162,8 +162,10 @@ internal class MotionSwitchRow(
             fullMs = motion.stateFadeMs.toLong(),
             minMs = motion.minSettleMs.toLong(),
         )
-        if (!animate || !isAttachedToWindow || !isLaidOut || !MiniTransitions.isEnabled(context) ||
-            duration <= 0L || abs(target - progress) < 0.001f
+        // Avoid isLaidOut: AOSP clears PFLAG3_IS_LAID_OUT on detach, and reattaching a cached page
+        // (e.g. cachedSettingsPage) does not re-run descendant layout() until something triggers it.
+        if (!animate || !isAttachedToWindow || trackView.width <= 0 || trackView.height <= 0 ||
+            !MiniTransitions.isEnabled(context) || duration <= 0L || abs(target - progress) < 0.001f
         ) {
             progress = target
             trackView.setProgress(progress)

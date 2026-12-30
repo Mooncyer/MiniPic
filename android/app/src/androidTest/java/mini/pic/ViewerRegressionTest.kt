@@ -805,6 +805,61 @@ class ViewerRegressionTest {
         }
     }
 
+    @Test fun settingsSwitchStillAnimatesAfterDetachAndReattach() {
+        assumeTrue(mini.ui.MiniTransitions.isEnabled(activity))
+        val initialCrownZoom = prefs.getBoolean("crownZoom", true)
+        val progressField = MotionSwitchRow::class.java.getDeclaredField("progress").apply { isAccessible = true }
+        val animatorField = MotionSwitchRow::class.java.getDeclaredField("progressAnimator").apply { isAccessible = true }
+        val showSel = MainActivity::class.java.getDeclaredMethod("showAlbumSelection", Page::class.java)
+            .apply { isAccessible = true }
+
+        fun assertAnimatesAfterReattach(label: String, expected: MotionSwitchRow) {
+            main {
+                val root = field("stableRoot") as android.view.ViewGroup
+                val actual = findView(root) { it is MotionSwitchRow } as MotionSwitchRow
+                assertSame(label, expected, actual)
+                assertTrue("$label should be attached", actual.isAttachedToWindow)
+                val wasChecked = actual.isChecked
+                val startProgress = progressField.getFloat(actual)
+                actual.performClick()
+                val targetProgress = if (!wasChecked) 1f else 0f
+                val animator = animatorField.get(actual) as? android.animation.ValueAnimator
+                assertTrue("$label should start progressAnimator", animator != null && animator.isStarted)
+                assertTrue("$label should not snap immediately", progressField.getFloat(actual) == startProgress && startProgress != targetProgress)
+                animator?.cancel()
+                progressField.setFloat(actual, targetProgress)
+            }
+            main {
+                val root = field("stableRoot") as android.view.ViewGroup
+                val actual = findView(root) { it is MotionSwitchRow } as MotionSwitchRow
+                actual.setChecked(initialCrownZoom, animate = false)
+                prefs.edit().putBoolean("crownZoom", initialCrownZoom).apply()
+            }
+        }
+
+        main { invoke("showAlbums") }
+        main { invoke("animateSlideToSettings") }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        val settingsSwitch = main {
+            val root = field("stableRoot") as android.view.ViewGroup
+            findView(root) { it is MotionSwitchRow } as MotionSwitchRow
+        }
+
+        main { showSel.invoke(activity, Page.SETTINGS) }
+        await { field("page") == Page.SELECT_ALBUMS && field("animating") == false }
+        main { assertFalse(settingsSwitch.isAttachedToWindow) }
+        main { activity.onBackPressed() }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        assertAnimatesAfterReattach("after SELECT_ALBUMS return", settingsSwitch)
+
+        main { activity.onBackPressed() }
+        await { field("page") == Page.ALBUMS && field("animating") == false }
+        main { assertFalse(settingsSwitch.isAttachedToWindow) }
+        main { invoke("animateSlideToSettings") }
+        await { field("page") == Page.SETTINGS && field("animating") == false }
+        assertAnimatesAfterReattach("after ALBUMS return", settingsSwitch)
+    }
+
     @Test fun albumSelectionToggleDefersGridDiffUntilReturn() {
         val folder = pics.first().folder
         main {
