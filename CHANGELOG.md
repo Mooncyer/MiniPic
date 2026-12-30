@@ -2,6 +2,16 @@
 
 MiniPic follows a lightweight release history. Detailed device and verification notes remain in [`docs/maintenance/DEVELOPMENT_STATUS.md`](docs/maintenance/DEVELOPMENT_STATUS.md).
 
+## [0.2.0] - 2026-12-30
+
+- 升级 MiniUI 至 `0.2.0-Beta`（继续固定离线包 SHA-256 校验），并升级 AGP `9.5.3` / Gradle `9.9.4` / Kotlin `2.5.0` / `compileSdk 36`、RecyclerView `1.4.0` 与 ExifInterface `1.4.2`；迁移至 `MiniDragFrame`、`MiniTransitions` 与新版页面/弹窗组件。
+- 外观与深色模式：设置页新增「跟随系统」（默认深色），改用 `ui.radioGroup()` 单选组控件；完善 Day/Night 主题资源并向系统声明已适配深色模式（API 29+ 禁用强制反色，API 31+ 同步 `UiModeManager.setApplicationNightMode()`），切换主题时平滑淡入淡出。
+- 滑动与转场手感：单图切换和边缘手势补充速度轻甩与反向取消判定，放大平移支持惯性滚动，邻图预览未解码完成时拖动仍保持跟手；右滑手势扩展为全屏可触发（看图与漫画页受右边缘贴边门控）。全路径页面跳转统一采用水平推拉与实时左边缘拖拽视差，并接入 API 33+ 预测性返回。
+- 动画一致性：统一开关控件为受动效令牌驱动的 `MotionSwitchRow`，并修复离开设置页再返回后因 `isLaidOut` 被清除导致开关瞬跳的问题；新增 `AlbumItemAnimator`，统一顶栏浮层、边缘取消回弹、冷图首帧与封面加载的时长与曲线，延迟系统栏切换至转场结束；修复 `PhotoView`/`MangaView` 在离屏时清空缓存导致操作页返回失效的问题。
+- 设置入口与交互体验：主页右上角新增设置按钮并将退出限定在标题文字本身；子页面补齐返回按钮与上下文标题，操作页将「删除」后置至底部；权限拒绝态与筛选空态增加引导按钮，设置页按分组整理并补充 `.nomedia` 说明，弹窗改为无描边样式并支持原位校验。看图与漫画页新增单击切换的极简顶部浮层工具栏。
+- 缩放双击复位、`.nomedia` 过滤与漫画断点续读：纯双击平滑复位至 `1f` 并居中归零；关闭「扫描隐藏文件」时本地扫描与缓存加载跳过含 `.nomedia` 文件的目录及子目录；新增 `MangaProgress` 按相册保存与恢复页码及滚动偏移，并在相册或图片变更时同步迁移或清理。
+- CI 与测试：扩展 `Build Signed Release APK` 支持 `*-beta` / `*-Beta` 自动构建；71 项 JVM 单元测试、Android Lint、Debug / `androidTest` 编译（51 项仪器测试）与签名 Release APK 校验均通过，`0.2.0-Beta` 已完成实机审查（`connectedDebugAndroidTest` 待后续设备回归）。
+
 ## [0.1.2] - 2026-12-26
 
 - 升级 MiniUI 至 `0.1.1`（离线包增加 `LICENSE` 与构建期 SHA-256 强制校验，跟随矩形屏满宽布局与单选框 `12dp` 内缩，并复用 `CrownDispatcher` 处理非查看器页表冠滚动）；Gradle Wrapper 固定 `distributionSha256Sum`，关闭无用的 Jetifier。

@@ -16,17 +16,17 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 | --- | --- |
 | 应用名称 | MiniPic / 图库 |
 | Application ID | `mini.pic` |
-| 版本 | `0.1.2` / `versionCode 12` |
+| 版本 | `0.2.0` / `versionCode 17` |
 | 界面语言 | 跟随 Android 系统语言，支持简体中文和英文，默认资源为英文 |
 | 主要设备 | OPPO Watch OWW211，Android 11，378 × 496 |
 | 最低系统 | Android API 23 |
-| 编译 / 目标 SDK | 35 / 35 |
-| 技术栈 | Kotlin、Android View、MiniUI 0.1.1、RecyclerView、ExifInterface |
-| 构建工具 | Gradle Wrapper 8.13、Android Gradle Plugin 8.1.0 |
+| 编译 / 目标 SDK | 36 / 35 |
+| 技术栈 | Kotlin 2.5.0、Android View、MiniUI 0.2.0-Beta、RecyclerView 1.4.0、ExifInterface 1.4.2 |
+| 构建工具 | Gradle Wrapper 9.9.4、Android Gradle Plugin 9.5.3 |
 | 支持 ABI | `armeabi-v7a`、`arm64-v8a`、Universal |
 | 许可证 | [GNU AGPL-3.0](LICENSE) |
 
-0.1.2 升级至 MiniUI 0.1.1，加强文件操作与相册编辑安全防护，修复浅色状态栏、新建相册校验、漫画内存/页码恢复与主题切换状态保持，并拆分核心模块。历史安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
+0.2.0 升级至 MiniUI 0.2.0-Beta 与 AGP 9.5.3 / Gradle 9.9.4 / compileSdk 36，完成深色模式系统适配、滑动惯性与全路径水平推拉转场、全应用动效一致性统一（含 `MotionSwitchRow` 与 `AlbumItemAnimator`）、主页设置入口、看图顶部浮层、缩放双击复位、`.nomedia` 过滤与漫画断点续读。历史安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
 
 ## 功能
 
@@ -80,7 +80,7 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 ### 环境要求
 
 - JDK 17
-- Android SDK Platform 35
+- Android SDK Platform 36
 - 可用的 Android SDK Build Tools
 - Windows、macOS 或 Linux 均可使用仓库中的 Gradle Wrapper
 
@@ -200,12 +200,14 @@ android/                         Android 工程和活跃源码
 │   ├── MangaView.kt             漫画连续阅读画布
 │   ├── ZoomGestureHelper.kt     共用的双击滑动与双指缩放手势
 │   ├── GestureFrameLayout.kt    边缘手势容器
-│   ├── PhotoSwipe.kt            纵向越界翻页状态机
-│   ├── DragFrame.kt             拖动位移按帧合并
+│   ├── PhotoSwipe.kt            纵向越界翻页与速度判定状态机
+│   ├── MangaProgress.kt         漫画按相册断点续读持久化与迁移
+│   ├── MotionSwitchRow.kt       受动效令牌驱动的统一开关控件
+│   ├── AlbumItemAnimator.kt     对齐动效令牌的相册网格动画
 │   ├── AppExecutors.kt          跨重建保留的文件 I/O 执行器
 │   └── AppIntents.kt            检查更新跳转 Intent
-├── app/src/test/                62 项 JVM 单元测试
-└── app/src/androidTest/         37 项设备 instrumentation 回归测试
+├── app/src/test/                71 项 JVM 单元测试
+└── app/src/androidTest/         51 项设备 instrumentation 回归测试
 
 docs/                            需求、技术、维护和硬件文档
 design/                          设计源、参考图和品牌素材
