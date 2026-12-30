@@ -115,7 +115,7 @@ class MainActivity : Activity() {
                     cancelViewerTransition()
                     clearViewerPrefetch()
                 }
-                cancelViewerLoads()
+                cancelViewerLoads(abortInFlight = true)
                 crownPages.reset()
                 viewer?.onViewportChanged = null
                 crownDispatcher.target = null
@@ -543,7 +543,7 @@ class MainActivity : Activity() {
             photoTouchActive = false
             queuedViewerSteps = 0
             crownPages.reset()
-            if (viewer?.hasImage() == true) cancelViewerLoads()
+            if (viewer?.hasImage() == true) cancelViewerLoads(abortInFlight = true)
             cancelViewerTransition()
             clearViewerPrefetch()
         }
@@ -809,6 +809,7 @@ class MainActivity : Activity() {
     }
 
     private fun discardViewerCache() {
+        currentPhotoPreview = null
         val cached = cachedViewerPage ?: return
         cachedViewerPage = null
         findPhotoView(cached)?.release()
@@ -1084,6 +1085,9 @@ class MainActivity : Activity() {
         if (step != 0 && target in viewerPics.indices && pendingViewerIndex == null) {
             crownPages.reset()
             loadViewerImage(photo, target, 0f)
+            if (pendingViewerIndex != null && (dragNeighbor != null || abs(photo.translationY) > 0.5f)) {
+                bounceViewerDrag(photo)
+            }
         } else if (dragNeighbor != null || abs(photo.translationY) > 0.5f) {
             bounceViewerDrag(photo)
         }
@@ -1494,10 +1498,12 @@ class MainActivity : Activity() {
         crownPages.reset()
         queuedViewerSteps = 0
         if (pendingViewerIndex != null && viewer?.hasImage() == true) {
-            cancelViewerLoads()
+            cancelViewerLoads(abortInFlight = false)
             viewer?.requestDetailUpdate()
         }
-        if (viewerTransitionDirection != 0 || viewerSlide != null || dragNeighbor != null) {
+        if (viewerTransitionDirection != 0 || viewerSlide != null || dragNeighbor != null ||
+            abs(viewer?.translationY ?: 0f) > 0f
+        ) {
             cancelViewerTransition(keepPreview = true)
         }
     }
@@ -1512,8 +1518,8 @@ class MainActivity : Activity() {
         viewerTransitionDirection = 0
         val host = viewerHost ?: return
         val current = viewer ?: return
+        current.animate().cancel()
         current.translationY = 0f
-        current.pageEntryBias = 0f
         for (i in host.childCount - 1 downTo 0) {
             if (host.getChildAt(i) !== current) host.removeViewAt(i)
         }
@@ -1538,16 +1544,15 @@ class MainActivity : Activity() {
     private fun positionViewerPages(oldPhoto: PhotoView, newPhoto: PhotoView?, direction: Int, offset: Float) {
         oldPhoto.translationY = offset
         val span = (viewerHost?.height ?: 0).coerceAtLeast(1).toFloat()
-        newPhoto?.let {
-            it.translationY = offset + direction * span
-            it.pageEntryBias = -it.translationY / span
-        }
+        newPhoto?.translationY = offset + direction * span
     }
 
     private fun animateViewerOffset(
         oldPhoto: PhotoView, newPhoto: PhotoView, direction: Int,
         end: Float, fullDuration: Long, finished: () -> Unit
     ) {
+        oldPhoto.animate().cancel()
+        newPhoto.animate().cancel()
         val start = oldPhoto.translationY
         val span = (viewerHost?.height ?: 0).coerceAtLeast(1).toFloat()
         val generation = ++viewerTransitionGeneration
@@ -1593,11 +1598,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun cancelViewerLoads() {
+    private fun cancelViewerLoads(abortInFlight: Boolean = false) {
         imageLoadGeneration++
-        imageLoadFuture?.cancel(true)
-        imageLoadFuture = null
-        imageIo.purge()
+        activeForegroundDecode?.callback = null
+        if (abortInFlight) {
+            activeForegroundDecode?.future?.cancel(true)
+            activeForegroundDecode = null
+            imageIo.purge()
+        }
         pendingViewerIndex = null
         crownLoad = false
         awaitingViewerPreview = null
@@ -1616,6 +1624,25 @@ class MainActivity : Activity() {
         val canPromote: Boolean, var wasDrawn: Boolean = false
     )
 
+    private data class ActivePhotoPreview(
+        val photo: PhotoView,
+        val key: ViewerPreviewKey,
+        val metadata: ImageMetadata,
+        val drawable: BitmapDrawable,
+        val canPromote: Boolean,
+    )
+
+    private class ForegroundDecodeWork(
+        val path: String,
+        val width: Int,
+        val height: Int,
+        val picModified: Long,
+        val picSize: Long,
+        var future: java.util.concurrent.Future<*>? = null,
+        var callback: ((ImageMetadata, Drawable?, String, ViewerPreviewKey?, Boolean) -> Unit)? = null,
+        var uiCompleted: Boolean = false,
+    )
+
     private class PrefetchWork(val width: Int, val height: Int) {
         var future: java.util.concurrent.Future<*>? = null
     }
@@ -1628,7 +1655,9 @@ class MainActivity : Activity() {
         java.util.concurrent.LinkedBlockingQueue<Runnable>()
     ) { work ->
         Thread({
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            android.os.Process.setThreadPriority(
+                android.os.Process.THREAD_PRIORITY_DEFAULT + android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE
+            )
             work.run()
         }, "MiniPic-preview-prefetch")
     }
@@ -1654,10 +1683,77 @@ class MainActivity : Activity() {
     private fun takeViewerPreview(pic: Pic, width: Int, height: Int): ViewerPreview? {
         val preview = viewerPreviewCache.remove(pic.path) ?: return null
         if (preview.key.width == width && preview.key.height == height &&
-            (pic.modified <= 0L || preview.key.modified == pic.modified) &&
+            (pic.modified <= 0L || cachedTimestampMatches(preview.key.modified, pic.modified)) &&
             (pic.size <= 0L || preview.key.size == pic.size)) return preview
         dropViewerPreview(preview)
         return null
+    }
+
+    private fun isHardwareBitmap(bitmap: Bitmap): Boolean =
+        Build.VERSION.SDK_INT >= 26 && bitmap.config == Bitmap.Config.HARDWARE
+
+    private fun isAdjacentViewerPath(path: String): Boolean =
+        viewerPics.getOrNull(viewerIndex + 1)?.path == path ||
+            viewerPics.getOrNull(viewerIndex - 1)?.path == path
+
+    private fun cacheOutgoingViewerPreview(
+        oldPhoto: PhotoView?,
+        oldIndex: Int,
+        target: Int,
+        outgoingPreview: ActivePhotoPreview?,
+        width: Int,
+        height: Int,
+    ) {
+        if (oldPhoto == null || outgoingPreview == null || outgoingPreview.photo !== oldPhoto) return
+        if (isExternal || abs(oldIndex - target) != 1) return
+        val oldPath = viewerPics.getOrNull(oldIndex)?.path ?: return
+        if (oldPath != outgoingPreview.key.path) return
+        if (outgoingPreview.key.width != width || outgoingPreview.key.height != height) return
+        val bitmap = outgoingPreview.drawable.bitmap
+        if (bitmap.isRecycled || isHardwareBitmap(bitmap)) return
+        if (bitmap.allocationByteCount.toLong() !in 1..neighborPreviewBytes(width, height)) return
+        viewerPrefetchWork.remove(oldPath)?.future?.cancel(true)
+        viewerPreviewCache.remove(oldPath)?.let(::dropViewerPreview)
+        // Wrap the immutable bitmap in a fresh drawable so the leaving view and cached neighbor do not share callbacks.
+        viewerPreviewCache[oldPath] = ViewerPreview(
+            key = outgoingPreview.key,
+            metadata = outgoingPreview.metadata,
+            drawable = BitmapDrawable(resources, bitmap),
+            canPromote = outgoingPreview.canPromote,
+            wasDrawn = true,
+        )
+    }
+
+    private fun stashOrReleaseOrphan(
+        work: ForegroundDecodeWork,
+        metadata: ImageMetadata,
+        drawable: Drawable?,
+        previewKey: ViewerPreviewKey?,
+        previewCanPromote: Boolean,
+    ) {
+        val bitmapDrawable = drawable as? BitmapDrawable
+        val bitmap = bitmapDrawable?.bitmap
+        val host = viewerHost
+        if (bitmapDrawable != null && bitmap != null && !bitmap.isRecycled &&
+            !isHardwareBitmap(bitmap) && previewKey != null &&
+            page == Page.VIEWER && !isExternal && !isFinishing && !isDestroyed &&
+            host != null && host.width == work.width && host.height == work.height &&
+            isAdjacentViewerPath(work.path) && work.path !in viewerPreviewCache &&
+            dragNeighbor?.preview?.key?.path != work.path &&
+            bitmap.allocationByteCount.toLong() in 1..neighborPreviewBytes(work.width, work.height)
+        ) {
+            viewerPrefetchWork.remove(work.path)?.future?.cancel(true)
+            viewerPreviewCache[work.path] = ViewerPreview(
+                key = previewKey,
+                metadata = metadata,
+                drawable = bitmapDrawable,
+                canPromote = previewCanPromote,
+                wasDrawn = false,
+            )
+            draggingPhoto?.let(::displayPhotoDrag)
+        } else {
+            releasePreview(drawable)
+        }
     }
 
     private fun prefetchViewerNeighbors() {
@@ -1725,6 +1821,7 @@ class MainActivity : Activity() {
                 if (Build.VERSION.SDK_INT >= 28) {
                     ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(path))) { decoder, info, _ ->
                         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
                         val fit = fittedPreviewSize(info.size.width, info.size.height, width, height)
                         val bounded = previewSizeWithinBytes(fit.first, fit.second, fit.first.toLong() * fit.second * 4L, budget)
                         val size = fittedPreviewSize(bounded.first, bounded.second, target.first, target.second)
@@ -1734,7 +1831,12 @@ class MainActivity : Activity() {
                         }
                     }
                 } else {
-                    (decoderHelper.decodeLegacyPreview(uri, target.first, target.second, metadata.orientation) as? BitmapDrawable)?.bitmap
+                    val oriented = orientedSize(metadata.width, metadata.height, metadata.orientation)
+                    val fit = fittedPreviewSize(oriented.first, oriented.second, width, height)
+                    val decoded = (decoderHelper.decodeLegacyPreview(uri, target.first, target.second, metadata.orientation) as? BitmapDrawable)?.bitmap
+                    canPromote = decoded != null && target.first == width && target.second == height &&
+                        decoded.width >= fit.first && decoded.height >= fit.second
+                    decoded
                 }
             } catch (_: OutOfMemoryError) {
                 coverCache.evictAll()
@@ -1753,7 +1855,7 @@ class MainActivity : Activity() {
     }
 
     private fun loadViewerImage(photo: PhotoView, target: Int, rotationForLoad: Float, fromCrown: Boolean = false) {
-        cancelViewerLoads()
+        cancelViewerLoads(abortInFlight = false)
         val pic = viewerPics.getOrNull(target) ?: return
         val path = pic.path
         val host = viewerHost ?: return
@@ -1764,13 +1866,19 @@ class MainActivity : Activity() {
             else Uri.fromFile(File(path))
         val width = host.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1)
         val height = host.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1)
-        fun commit(metadata: ImageMetadata, drawable: Drawable?, displayName: String, promoted: ViewerPreview? = null) {
+        fun commit(
+            metadata: ImageMetadata,
+            drawable: Drawable?,
+            displayName: String,
+            promoted: ViewerPreview? = null,
+            previewKey: ViewerPreviewKey? = null,
+            previewCanPromote: Boolean = false,
+        ) {
             if (generation != imageLoadGeneration || photo !== viewer || viewerHost !== host || page != Page.VIEWER ||
                 viewerPics.getOrNull(target)?.path != path || isFinishing || isDestroyed) {
                 if (promoted != null) dropViewerPreview(promoted) else releasePreview(drawable)
                 return
             }
-            imageLoadFuture = null
             pendingViewerIndex = null
             crownLoad = false
             if (drawable == null) {
@@ -1781,8 +1889,11 @@ class MainActivity : Activity() {
                 toast(getString(R.string.image_load_failed))
                 return
             }
-            val oldPhoto = photo.takeIf { it.hasImage() && target != viewerIndex }
-            val direction = target.compareTo(viewerIndex)
+            val oldIndex = viewerIndex
+            val outgoingPreview = currentPhotoPreview
+            val oldPhoto = photo.takeIf { it.hasImage() && target != oldIndex }
+            val direction = target.compareTo(oldIndex)
+            cacheOutgoingViewerPreview(oldPhoto, oldIndex, target, outgoingPreview, width, height)
             val preparedView = dragNeighbor?.takeIf { it.index == target }?.view
             if (preparedView != null) dragNeighbor = null else discardDragNeighbor(keep = true)
             val incoming = preparedView ?: if (oldPhoto == null) photo else newViewerPhoto().also {
@@ -1791,6 +1902,14 @@ class MainActivity : Activity() {
             viewer = incoming
             viewerIndex = target
             rotation = rotationForLoad
+            val activeKey = promoted?.key ?: previewKey
+            val activeCanPromote = promoted?.canPromote ?: previewCanPromote
+            currentPhotoPreview = if (rotationForLoad == 0f && drawable is BitmapDrawable &&
+                !drawable.bitmap.isRecycled && !isHardwareBitmap(drawable.bitmap) &&
+                activeKey != null && drawable.bitmap.allocationByteCount.toLong() in 1..neighborPreviewBytes(width, height)
+            ) {
+                ActivePhotoPreview(incoming, activeKey, metadata, drawable, activeCanPromote)
+            } else null
             if (direction != 0) lastPageDirection = direction
             bindViewerImage(incoming, uri, metadata, drawable, rotationForLoad)
             incoming.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -1816,20 +1935,69 @@ class MainActivity : Activity() {
             }
         }
         fun decodeForeground() {
-            imageLoadFuture = imageIo.submit {
+            val callback: (ImageMetadata, Drawable?, String, ViewerPreviewKey?, Boolean) -> Unit =
+                { metadata, drawable, displayName, key, canPromote ->
+                    commit(metadata, drawable, displayName, previewKey = key, previewCanPromote = canPromote)
+                }
+            val existing = activeForegroundDecode
+            if (existing != null && !existing.uiCompleted &&
+                existing.path == path && existing.width == width && existing.height == height &&
+                existing.picModified == pic.modified && existing.picSize == pic.size
+            ) {
+                existing.callback = callback
+                return
+            }
+            if (existing != null) {
+                existing.callback = null
+                existing.future?.cancel(true)
+                activeForegroundDecode = null
+                imageIo.purge()
+            }
+            val budget = neighborPreviewBytes(width, height)
+            val work = ForegroundDecodeWork(path, width, height, pic.modified, pic.size, callback = callback)
+            activeForegroundDecode = work
+            work.future = imageIo.submit {
                 if (!mediaOps.isAllowedFileUri(uri)) {
-                    runOnUiThread { commit(ImageMetadata(1, 1), null, getString(R.string.image_load_failed)) }
+                    runOnUiThread {
+                        work.uiCompleted = true
+                        if (activeForegroundDecode === work) activeForegroundDecode = null
+                        val cb = work.callback
+                        work.callback = null
+                        cb?.invoke(ImageMetadata(1, 1), null, getString(R.string.image_load_failed), null, false)
+                    }
                     return@submit
                 }
                 val displayName = if (uri.scheme == "content") mediaOps.resolveDisplayName(path) else File(uri.path ?: path).name
                 val metadata = decoderHelper.readImageMetadata(uri)
                 if (Thread.currentThread().isInterrupted) return@submit
-                val drawable = decoderHelper.decodeDrawable(uri, width, height, metadata.orientation)
+                val localPath = if (uri.scheme == "file") uri.path else if (uri.scheme == null) path else null
+                val previewKey = localPath?.let { viewerPreviewKey(it, width, height) }
+                val drawable = decoderHelper.decodeDrawable(
+                    uri, width, height, metadata.orientation, preferSoftwareWithinBytes = budget
+                )
                 if (Thread.currentThread().isInterrupted || isFinishing || isDestroyed) {
                     releasePreview(drawable)
                     return@submit
                 }
-                runOnUiThread { commit(metadata, drawable, displayName) }
+                val previewCanPromote = if (drawable is BitmapDrawable && !drawable.bitmap.isRecycled &&
+                    !isHardwareBitmap(drawable.bitmap)
+                ) {
+                    val oriented = orientedSize(metadata.width, metadata.height, metadata.orientation)
+                    val fit = fittedPreviewSize(oriented.first, oriented.second, width, height)
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        drawable.bitmap.width == fit.first && drawable.bitmap.height == fit.second
+                    } else {
+                        drawable.bitmap.width >= fit.first && drawable.bitmap.height >= fit.second
+                    }
+                } else false
+                runOnUiThread {
+                    work.uiCompleted = true
+                    if (activeForegroundDecode === work) activeForegroundDecode = null
+                    val cb = work.callback
+                    work.callback = null
+                    if (cb != null) cb(metadata, drawable, displayName, previewKey, previewCanPromote)
+                    else stashOrReleaseOrphan(work, metadata, drawable, previewKey, previewCanPromote)
+                }
             }
         }
         val prepared = dragNeighbor?.takeIf { it.index == target }?.preview
@@ -2286,7 +2454,8 @@ class MainActivity : Activity() {
     private var viewerTransitionGeneration = 0L
     private var viewerTransitionDirection = 0
     private var imageLoadGeneration = 0L
-    private var imageLoadFuture: java.util.concurrent.Future<*>? = null
+    private var activeForegroundDecode: ForegroundDecodeWork? = null
+    private var currentPhotoPreview: ActivePhotoPreview? = null
     private var pendingViewerIndex: Int? = null
     private var detailRequestGeneration = 0L
     private var detailRequestFuture: java.util.concurrent.Future<*>? = null
@@ -2457,6 +2626,8 @@ class MainActivity : Activity() {
     }
 
     private fun buildViewerPage(activate: Boolean = true, applyBars: Boolean = true): View {
+        cancelViewerLoads(abortInFlight = true)
+        currentPhotoPreview = null
         clearViewerPrefetch()
         cancelViewerTransition()
         viewerHost = null
@@ -3282,7 +3453,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         saveCurrentMangaProgress()
         dismissActiveDialog()
-        cancelViewerLoads()
+        cancelViewerLoads(abortInFlight = true)
         clearViewerPrefetch()
         viewerPrefetchIo.shutdownNow()
         stableRoot.removeCallbacks(settingsWarmup)

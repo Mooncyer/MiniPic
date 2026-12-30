@@ -143,8 +143,10 @@ internal fun queuedPhotoSteps(queued: Int, input: Int, base: Int, size: Int): In
     return requestedPageIndex(base, steps, size) - base
 }
 
+internal const val MAX_PREVIEW_BITMAP_PIXELS = 8_000_000L
+
 internal fun neighborPreviewBytes(width: Int, height: Int): Long =
-    minOf(width.coerceAtLeast(1).toLong() * height.coerceAtLeast(1), 196_608L) * 4L
+    minOf(width.coerceAtLeast(1).toLong() * height.coerceAtLeast(1), MAX_PREVIEW_BITMAP_PIXELS) * 4L
 
 internal fun previewSizeWithinBytes(width: Int, height: Int, bytes: Long, budget: Long): Pair<Int, Int> {
     if (bytes <= budget) return width to height

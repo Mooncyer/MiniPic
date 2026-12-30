@@ -1234,6 +1234,128 @@ class ViewerRegressionTest {
         await { bar.visibility == View.VISIBLE }
     }
 
+    @Test fun letterboxedAndZoomedPagesTranslateRigidlyWithoutRelativeDrift() {
+        val wideList = listOf(Color.RED, Color.BLUE).mapIndexed { i, color ->
+            val file = File(dir, "wide-$i.png")
+            Bitmap.createBitmap(400, 200, Bitmap.Config.ARGB_8888).also { bitmap ->
+                bitmap.eraseColor(color)
+                file.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                bitmap.recycle()
+            }
+            Pic(file.absolutePath, dir.absolutePath, file.lastModified(), file.length())
+        }
+        main { show(wideList, 0) }
+        awaitImage(0, wideList)
+        await { previewReady(wideList[1]) }
+        val now = SystemClock.uptimeMillis()
+        main {
+            val outgoing = photo()
+            outgoing.zoomBy(kotlin.math.ln(2f) / .055f)
+            val savedScale = photoFieldFloat("userScale")
+            val savedTx = photoFieldFloat("tx")
+            val h = outgoing.height.toFloat()
+            val host = field("viewerHost") as android.view.ViewGroup
+            // Pan slightly toward the bottom edge first so the zoomed photo is off-center, then drag past the edge.
+            touch(MotionEvent.ACTION_DOWN, now, h * .85f)
+            touch(MotionEvent.ACTION_MOVE, now, h * .15f)
+            assertEquals(2, host.childCount)
+            val neighbor = host.getChildAt(1) as PhotoView
+            assertTrue(outgoing.translationY < -1f)
+            assertEquals(h, neighbor.translationY - outgoing.translationY, .05f)
+            assertEquals(savedScale, photoFieldFloat("userScale"), .001f)
+            assertEquals(savedTx, photoFieldFloat("tx"), .001f)
+            assertTrue(runCatching { PhotoView::class.java.getDeclaredField("pageEntryBias") }.isFailure)
+            touch(MotionEvent.ACTION_CANCEL, now, h * .15f)
+        }
+        await { photo().translationY == 0f }
+    }
+
+    @Test fun mediaStoreTimestampMatchesPreviewAndOutgoingBitmapIsReused() {
+        val file1 = File(pics[1].path)
+        assertTrue(file1.setLastModified((System.currentTimeMillis() / 1000L) * 1000L + 432L))
+        val truncatedModified = (file1.lastModified() / 1000L) * 1000L
+        val mediaStoreList = listOf(
+            pics[0],
+            pics[1].copy(modified = truncatedModified, size = file1.length()),
+            pics[2],
+        )
+        main { show(mediaStoreList, 0) }
+        awaitImage(0, mediaStoreList)
+        await { previewReady(mediaStoreList[1]) }
+        val takePreview = MainActivity::class.java.getDeclaredMethod(
+            "takeViewerPreview", Pic::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        ).apply { isAccessible = true }
+        val hostSize = main {
+            val host = field("viewerHost") as View
+            host.width to host.height
+        }
+        main {
+            val hit = takePreview.invoke(activity, mediaStoreList[1], hostSize.first, hostSize.second)
+            assertNotNull("MediaStore second-precision timestamp should hit preview cache", hit)
+            // Rebuild to repopulate cache cleanly before verifying outgoing reuse.
+            show(mediaStoreList, 0)
+        }
+        awaitImage(0, mediaStoreList)
+        await { previewReady(mediaStoreList[1]) }
+        val blocker = java.util.concurrent.CountDownLatch(1)
+        val prefetchPool = main { field("viewerPrefetchIo") as java.util.concurrent.ExecutorService }
+        repeat(2) { prefetchPool.submit { blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) } }
+        try {
+            main {
+                step(1)
+                assertEquals(1, field("viewerIndex"))
+                assertTrue("Outgoing bitmap should be reused immediately in preview cache", previewReady(mediaStoreList[0]))
+            }
+        } finally {
+            blocker.countDown()
+        }
+    }
+
+    @Test fun slowDecodeSettlesBackWithoutDeadZoneAndReusesInFlightTask() {
+        val blocker = java.util.concurrent.CountDownLatch(1)
+        val started = java.util.concurrent.CountDownLatch(1)
+        val imagePool = main { field("imageIo") as java.util.concurrent.ExecutorService }
+        val prefetchPool = main { field("viewerPrefetchIo") as java.util.concurrent.ExecutorService }
+        main {
+            invoke("clearViewerPrefetch")
+            repeat(2) { prefetchPool.submit { blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) } }
+            imagePool.submit { started.countDown(); blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        }
+        try {
+            assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            val h = main { photo().height.toFloat() }
+            var now = SystemClock.uptimeMillis()
+            main {
+                touch(MotionEvent.ACTION_DOWN, now, h * .70f)
+                touch(MotionEvent.ACTION_MOVE, now, h * .25f)
+                assertTrue(photo().translationY < -1f)
+                touch(MotionEvent.ACTION_UP, now, h * .25f)
+                assertEquals(1, field("pendingViewerIndex"))
+            }
+            await { kotlin.math.abs(photo().translationY) < 1f }
+            val firstFuture = main {
+                val work = field("activeForegroundDecode")
+                assertNotNull(work)
+                work!!.javaClass.getDeclaredField("future").apply { isAccessible = true }.get(work)
+            }
+            now = SystemClock.uptimeMillis()
+            main {
+                touch(MotionEvent.ACTION_DOWN, now, h * .85f)
+                touch(MotionEvent.ACTION_MOVE, now, h * .35f)
+                assertTrue("Bottom-half touch should still drag photo", photo().translationY < -1f)
+                touch(MotionEvent.ACTION_UP, now, h * .35f)
+                assertEquals(1, field("pendingViewerIndex"))
+                val secondWork = field("activeForegroundDecode")
+                assertNotNull(secondWork)
+                val secondFuture = secondWork!!.javaClass.getDeclaredField("future").apply { isAccessible = true }.get(secondWork)
+                assertSame("Re-swiping same slow image should reuse in-flight decode", firstFuture, secondFuture)
+            }
+        } finally {
+            blocker.countDown()
+        }
+        awaitImage(1, pics)
+    }
+
     private fun dispatchScroll(axis: Int, value: Float): Boolean {
         val properties = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE }
         val coords = MotionEvent.PointerCoords().apply { x = 1f; y = 1f; setAxisValue(axis, value) }

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
+import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -18,8 +19,6 @@ import java.io.File
 import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
-
-private const val MAX_ORIENTED_BITMAP_PIXELS = 8_000_000L
 
 data class DetailRequest(
     val token: Long,
@@ -108,7 +107,13 @@ internal class ImageDecoderHelper(
         }
     }
 
-    fun decodeDrawable(uri: Uri, maxWidth: Int, maxHeight: Int, orientation: Int): Drawable? = try {
+    fun decodeDrawable(
+        uri: Uri,
+        maxWidth: Int,
+        maxHeight: Int,
+        orientation: Int,
+        preferSoftwareWithinBytes: Long = 0L,
+    ): Drawable? = try {
         if (Build.VERSION.SDK_INT >= 28) {
             val filePath = if (uri.scheme == "file") uri.path else null
             val source = if (filePath != null) {
@@ -120,6 +125,12 @@ internal class ImageDecoderHelper(
                 val target = fittedPreviewSize(info.size.width, info.size.height, maxWidth, maxHeight)
                 if (target.first != info.size.width || target.second != info.size.height) {
                     decoder.setTargetSize(target.first, target.second)
+                }
+                if (!info.isAnimated && preferSoftwareWithinBytes > 0L &&
+                    target.first.toLong() * target.second * 4L <= preferSoftwareWithinBytes
+                ) {
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
                 }
                 decoder.isMutableRequired = false
             }
@@ -196,7 +207,7 @@ internal class ImageDecoderHelper(
         if (orientation !in 2..8) return raw
         val orientedBitmap = orientedSize(raw.width, raw.height, orientation)
         val pixels = orientedBitmap.first.toLong() * orientedBitmap.second.toLong()
-        if (orientedBitmap.first <= 0 || orientedBitmap.second <= 0 || pixels > MAX_ORIENTED_BITMAP_PIXELS) {
+        if (orientedBitmap.first <= 0 || orientedBitmap.second <= 0 || pixels > MAX_PREVIEW_BITMAP_PIXELS) {
             return raw
         }
         val source = floatArrayOf(

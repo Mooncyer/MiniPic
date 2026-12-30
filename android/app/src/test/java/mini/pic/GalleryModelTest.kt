@@ -110,9 +110,18 @@ class GalleryModelTest {
     fun neighborPreviewBudgetScalesWithViewportAndAllocation() {
         assertEquals(480_000L, neighborPreviewBytes(300, 400))
         assertEquals(749_952L, neighborPreviewBytes(378, 496))
-        assertEquals(786_432L, neighborPreviewBytes(1080, 1920))
+        assertEquals(8_294_400L, neighborPreviewBytes(1080, 1920))
+        assertEquals(MAX_PREVIEW_BITMAP_PIXELS * 4L, neighborPreviewBytes(Int.MAX_VALUE, Int.MAX_VALUE))
         assertEquals(100 to 200, previewSizeWithinBytes(100, 200, 80_000, 80_000))
         assertEquals(50 to 100, previewSizeWithinBytes(100, 200, 160_000, 40_000))
+    }
+
+    @Test
+    fun cachedTimestampMatchesExactAndMediaStoreSecondPrecision() {
+        assertTrue(cachedTimestampMatches(1_700_000_000_432L, 1_700_000_000_432L))
+        assertTrue(cachedTimestampMatches(1_700_000_000_432L, 1_700_000_000_000L))
+        assertFalse(cachedTimestampMatches(1_700_000_001_432L, 1_700_000_000_000L))
+        assertFalse(cachedTimestampMatches(1_700_000_000_432L, 1_700_000_000_123L))
     }
 
     @Test

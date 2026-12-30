@@ -70,12 +70,6 @@ class PhotoView(context: Context) : View(context) {
     var onSingleTap: (() -> Unit)? = null
     var motion: MiniMotion = MiniTokens.Dark.motion
     var preserveStateOnDetach: Boolean = false
-    var pageEntryBias = 0f
-        set(value) {
-            if (field == value) return
-            field = value
-            postInvalidateOnAnimation()
-        }
     var onViewportChanged: ((DetailRequest) -> Unit)? = null
 
     private val zoomGestures = ZoomGestureHelper(
@@ -342,8 +336,7 @@ class PhotoView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         canvas.save()
-        val letterbox = (height - displayedHeight * fitScale * userScale).coerceAtLeast(0f) / 2f
-        canvas.translate(width / 2f + tx, height / 2f + ty + letterbox * pageEntryBias)
+        canvas.translate(width / 2f + tx, height / 2f + ty)
         if (photoAngle != 0) canvas.rotate(photoAngle.toFloat())
         canvas.scale(fitScale * userScale, fitScale * userScale)
         drawPreview(canvas)
