@@ -219,6 +219,12 @@ class MangaView(
 
     internal fun currentPageIndex(): Int = currentPage.coerceIn(0, (pageList.size - 1).coerceAtLeast(0))
 
+    internal fun replacePageAt(index: Int, updated: Pic): Boolean {
+        if (index !in pageList.indices) return false
+        pageList[index] = updated
+        return true
+    }
+
     /**
      * Removes a page in-place while preserving already-decoded bitmaps for remaining pages.
      * Returns false when the layout is not ready, index is invalid, or this was the last page.

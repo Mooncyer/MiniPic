@@ -38,7 +38,33 @@ internal class PhotoVisibilityFiles(private val storage: File) {
         return Target(source, destination)
     }
 
+    // Lexical only: builds a validated same-directory rename target for a photo.
+    fun renameTarget(path: String, newName: String): Target? {
+        val source = File(path)
+        if (!source.isAbsolute || !underStorage(source) ||
+            source.path.split('/').any { it == "." || it == ".." }) return null
+        val parent = source.parentFile ?: return null
+        val validated = validPhotoRenameName(source.name, newName) ?: return null
+        return Target(source, File(parent, validated))
+    }
+
     fun change(target: Target): PhotoVisibilityChange = try {
+        val checked = this.target(target.source.path, target.destination.name.startsWith('.'))
+            ?: return PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
+        if (checked != target) return PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
+        changeChecked(target)
+    } catch (_: IOException) {
+        PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
+    } catch (_: ErrnoException) {
+        PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
+    } catch (_: SecurityException) {
+        PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
+    }
+
+    fun rename(target: Target): PhotoVisibilityChange = try {
+        val checked = renameTarget(target.source.path, target.destination.name)
+            ?: return PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
+        if (checked != target) return PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
         changeChecked(target)
     } catch (_: IOException) {
         PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
@@ -51,8 +77,6 @@ internal class PhotoVisibilityFiles(private val storage: File) {
     private fun changeChecked(target: Target): PhotoVisibilityChange {
         val failure = PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
         val (source, destination) = target
-        val checked = this.target(source.path, destination.name.startsWith('.')) ?: return failure
-        if (checked != target) return failure
         val root = storage.canonicalFile
         val lexicalRoot = if (source.path.startsWith(storage.absolutePath + "/")) storage.absoluteFile else File("/sdcard")
         val relative = source.path.removePrefix(lexicalRoot.path + "/")

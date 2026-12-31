@@ -34,9 +34,16 @@
     <string name="updates_no_handler">No app can open the releases page</string>
     <string name="action_copy">Copy</string>
     <string name="action_move">Move</string>
+    <string name="action_rename">Rename</string>
     <string name="action_delete">Delete</string>
     <string name="action_rotate">Rotate</string>
     <string name="action_set_cover">Set as cover</string>
+    <string name="photo_name">File name</string>
+    <string name="invalid_photo_name">Invalid image file name</string>
+    <string name="photo_renamed">Photo renamed</string>
+    <string name="photo_renamed_hidden">Photo renamed and hidden</string>
+    <string name="photo_renamed_published">Photo renamed and published</string>
+    <string name="photo_rename_failed">Could not rename the photo</string>
     <string name="photo_hide">Hide photo</string>
     <string name="photo_publish">Publish photo</string>
     <string name="photo_hidden">Photo hidden</string>

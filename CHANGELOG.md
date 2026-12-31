@@ -10,6 +10,7 @@ MiniPic follows a lightweight release history. Detailed device and verification 
 - 设置页与操作页实时拖动悬停预览：主页左滑进入设置页与看图页左滑进入操作页统一使用 `MiniDragFrame` 与 `pushHorizontal` 同源 Z 序/缓动/时长，拖动过程中实时跟手悬停预览；操作页新增预热缓存与原地标题/按钮差量更新，冷启动拖动时先挂载轻壳并在首帧填充按钮。
 - 漫画模式动态解码窗口：将硬编码 `MANGA_BITMAP_KEEP_RADIUS = 2` 替换为按实际视口高度、缩放倍数和页面几何计算的动态加载/滞回保留窗口（同时保底小屏 `minRadius = 2`），解决长屏（≥16:9）、横图多格及缩小时底部留空与边界抖动问题。
 - 文件操作体验优化（Part.2）：删除/移动/隐藏图片时不再退出当前相册，仅在相册清空时返回主页；新增纯函数 `applyPhotoMutation()` 与 `mangaOffsetAfterPageRemoval()`，操作成功后立即更新内存 `albums`、`coverPrefs`、`coverCache`、`mangaProgressPrefs` 并异步原子落盘 `album_cache.json`，同时标记 `albumsSelectionDirty` 以便返回主页时平滑 Diff 更新；保留跨 `ACTIONS` / `PICK_ALBUM` 的邻图预览缓存（普通看图首帧直出替代图），`MangaView.removePageAt()` 原地移除单页并平移已解码位图与滚动偏移；`MediaOperations.copy()` 返回目标 `Pic` 使复制与源删除失败可零重解码瞬时返回，并补充 `photoFileOpInProgress` 并发保护。
+- 图片重命名：操作页「移动」与「旋转」之间新增「重命名」入口（复用 `PhotoVisibilityFiles` 原子 `O_EXCL` / `O_NOFOLLOW` 防覆盖重命名机制）；支持将图片重命名为以 `.` 开头的隐藏文件名或去除前导 `.` 公开，自动根据文件名前导 `.` 与「扫描隐藏文件」设置决定显隐（隐藏时原地切换至相邻图或仅在清空时退回相册，公开/普通重命名保持原图、缩放与漫画阅读进度），并同步提示「已重命名 / 已重命名并隐藏 / 已重命名并公开」。
 
 ## [0.2.0] - 2026-12-30
 

@@ -45,3 +45,19 @@ internal fun applyPhotoMutation(
     }
     return AlbumMutationResult(snapshot, staleCovers)
 }
+
+/**
+ * Validate a user-entered image filename for rename.
+ * Allows leading-dot names (e.g. ".photo.jpg") so users can rename a photo into a hidden file,
+ * while rejecting unchanged names, system markers, traversal chars, and unsupported extensions.
+ */
+internal fun validPhotoRenameName(currentName: String, rawInput: String): String? {
+    val name = rawInput.trim()
+    if (name == currentName) return null
+    if (!validAlbumFolderName(name)) return null
+    if (name.equals(GALLERY_SIGNATURE, ignoreCase = true) || name.equals(".nomedia", ignoreCase = true)) {
+        return null
+    }
+    if (!isSupportedImageName(name)) return null
+    return name
+}

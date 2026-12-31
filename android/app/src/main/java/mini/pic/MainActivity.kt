@@ -66,8 +66,8 @@ enum class Page { ALBUMS, SETTINGS, VIEWER, ACTIONS, ALBUM_ACTIONS, PICK_ALBUM, 
 
 class MainActivity : Activity() {
     private enum class PhotoAction(val labelRes: Int) {
-        COPY(R.string.action_copy), MOVE(R.string.action_move), DELETE(R.string.action_delete),
-        ROTATE(R.string.action_rotate), SET_COVER(R.string.action_set_cover),
+        COPY(R.string.action_copy), MOVE(R.string.action_move), RENAME(R.string.action_rename),
+        DELETE(R.string.action_delete), ROTATE(R.string.action_rotate), SET_COVER(R.string.action_set_cover),
         HIDE(R.string.photo_hide), PUBLISH(R.string.photo_publish)
     }
 
@@ -2627,6 +2627,9 @@ class MainActivity : Activity() {
     private fun photoActionTypes(): List<PhotoAction> = buildList {
         add(PhotoAction.COPY)
         add(PhotoAction.MOVE)
+        viewerPics.getOrNull(viewerIndex)?.let { pic ->
+            if (canRenamePhoto(pic)) add(PhotoAction.RENAME)
+        }
         if (mangaViewer == null) add(PhotoAction.ROTATE)
         if (!isExternal) add(PhotoAction.SET_COVER)
         viewerPics.getOrNull(viewerIndex)?.let { pic ->
@@ -3470,6 +3473,7 @@ class MainActivity : Activity() {
                 pendingFileOp = action
                 ensureWriteAccess { showAlbumPicker() }
             }
+            PhotoAction.RENAME -> ensureWriteAccess { promptPhotoRename() }
             PhotoAction.SET_COVER -> setAsCover()
             PhotoAction.HIDE, PhotoAction.PUBLISH -> runPhotoVisibilityChange(hide = action == PhotoAction.HIDE)
         }
@@ -3615,13 +3619,107 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun photoLocalPath(pic: Pic): String? = if (isExternal) {
+        val source = Uri.parse(pic.path)
+        if (source.scheme != "file" || !source.authority.isNullOrEmpty()) null else source.path
+    } else pic.path
+
     private fun photoVisibilityTarget(pic: Pic, hide: Boolean): PhotoVisibilityFiles.Target? {
-        val path = if (isExternal) {
-            val source = Uri.parse(pic.path)
-            if (source.scheme != "file" || !source.authority.isNullOrEmpty()) return null
-            source.path ?: return null
-        } else pic.path
+        val path = photoLocalPath(pic) ?: return null
         return photoVisibilityFiles.target(path, hide)
+    }
+
+    private fun canRenamePhoto(pic: Pic): Boolean {
+        val path = photoLocalPath(pic) ?: return false
+        val name = File(path).name
+        if (name.isEmpty()) return false
+        val probe = if (name.equals("minipic_probe.jpg", ignoreCase = true)) "minipic_probe2.jpg" else "minipic_probe.jpg"
+        return photoVisibilityFiles.renameTarget(path, probe) != null
+    }
+
+    private fun promptPhotoRename() {
+        if (photoVisibilityInProgress || photoFileOpInProgress || albumEditInProgress) return
+        val list = viewerPics
+        val index = viewerIndex
+        val pic = list.getOrNull(index) ?: return
+        val path = photoLocalPath(pic) ?: return
+        val currentName = File(path).name
+        val actionView = stableRoot.getChildAt(0) ?: return
+        val openedIntent = intent
+        val lastDot = currentName.lastIndexOf('.')
+        val input = ui.textField(initialText = currentName, hint = getString(R.string.photo_name)).apply {
+            if (lastDot > 0) setSelection(0, lastDot) else selectAll()
+        }
+        var dialogRef: Dialog? = null
+        dialogRef = showMiniDialog(
+            title = R.string.action_rename,
+            content = input,
+            actions = listOf(
+                MiniAction(getString(R.string.action_rename), MiniButtonStyle.PRIMARY, dismissOnClick = false) {
+                    val trimmed = input.text.toString().trim()
+                    when {
+                        trimmed == currentName -> dialogRef?.dismiss()
+                        else -> {
+                            val target = photoVisibilityFiles.renameTarget(path, trimmed)
+                            if (target == null) {
+                                input.error = getString(R.string.invalid_photo_name)
+                            } else {
+                                dialogRef?.dismiss()
+                                runPhotoRename(target, list, index, pic, actionView, openedIntent)
+                            }
+                        }
+                    }
+                },
+                MiniAction(getString(R.string.cancel), MiniButtonStyle.SECONDARY) {},
+            ),
+        )
+    }
+
+    private fun runPhotoRename(
+        target: PhotoVisibilityFiles.Target,
+        list: List<Pic>,
+        index: Int,
+        pic: Pic,
+        actionView: View,
+        openedIntent: Intent,
+    ) {
+        fun stillAtTarget(): Boolean = !isFinishing && !isDestroyed && page == Page.ACTIONS &&
+            stableRoot.getChildAt(0) === actionView && viewerPics === list && viewerIndex == index &&
+            viewerPics.getOrNull(index) === pic && intent === openedIntent
+
+        if (!stillAtTarget() || photoVisibilityInProgress || albumEditInProgress ||
+            photoFileOpInProgress || !hasWriteAccess()
+        ) {
+            return
+        }
+        photoVisibilityInProgress = true
+        io.execute {
+            val result = if (hasWriteAccess()) photoVisibilityFiles.rename(target) else null
+            runOnUiThread {
+                photoVisibilityInProgress = false
+                if (isFinishing || isDestroyed || result == null) return@runOnUiThread
+                when (result.result) {
+                    PhotoVisibilityResult.DONE -> result.photo?.let { updated ->
+                        val oldPath = File(updated.folder, target.source.name).path
+                        updatePhotoVisibilitySnapshot(oldPath, updated, result.keepEmptyAlbum)
+                        reconcilePhotoVisibilityViewer(oldPath, updated, openedIntent, stillAtTarget())
+                        val wasHidden = target.source.name.startsWith('.')
+                        val isHidden = target.destination.name.startsWith('.')
+                        val messageRes = when {
+                            !wasHidden && isHidden -> R.string.photo_renamed_hidden
+                            wasHidden && !isHidden -> R.string.photo_renamed_published
+                            else -> R.string.photo_renamed
+                        }
+                        toast(getString(messageRes))
+                    }
+                    PhotoVisibilityResult.CONFLICT -> toast(getString(R.string.photo_visibility_conflict))
+                    PhotoVisibilityResult.FAILED -> toast(getString(R.string.photo_rename_failed))
+                }
+            }
+            result?.photo?.let { updated ->
+                mediaOps.notifyMediaScanner(File(updated.folder, target.source.name).path, updated.path)
+            }
+        }
     }
 
     private fun runPhotoVisibilityChange(hide: Boolean) {
@@ -3725,6 +3823,11 @@ class MainActivity : Activity() {
         }
         viewerIndex = nextIndex ?: 0
         if (!visible && selected) rotation = 0f
+        if (visible && selected) {
+            viewerUri = Uri.fromFile(File(updated.path))
+            viewer?.contentDescription = File(updated.path).name
+            currentPhotoPreview = currentPhotoPreview?.let { it.copy(key = it.key.copy(path = updated.path)) }
+        }
         if (page == Page.VIEWER || page == Page.ACTIONS) {
             val manga = mangaViewer
             if (!visible && nextIndex != null) {
@@ -3750,7 +3853,27 @@ class MainActivity : Activity() {
                         returnToViewer(invalidateCache = true)
                     }
                 }
-                manga != null -> returnToAlbums()
+                manga != null -> {
+                    manga.replacePageAt(editedIndex, updated)
+                    updateViewerCounter()
+                    saveCurrentMangaProgress()
+                    discardActionsCache()
+                    if (returnFromActions) {
+                        returnToViewer(invalidateCache = false)
+                    } else if (page == Page.ACTIONS && selected) {
+                        val body = cachedActionsScaffold?.body ?: actionsBody
+                        if (body != null) {
+                            cachedActionsTitleView?.text = currentPhotoTitle()
+                            populateActionsBody(body, photoActionTypes())
+                        } else {
+                            replaceContent(buildActionsPage())
+                        }
+                    }
+                }
+                visible && returnFromActions -> {
+                    discardActionsCache()
+                    returnToViewer(invalidateCache = false)
+                }
                 returnFromActions -> {
                     val hostSize = viewerHost?.let { host ->
                         if (host.width > 0 && host.height > 0) host.width to host.height else null
@@ -3762,10 +3885,14 @@ class MainActivity : Activity() {
                     )
                 }
                 page == Page.VIEWER && selected -> {
-                    val hostSize = viewerHost?.let { host ->
-                        if (host.width > 0 && host.height > 0) host.width to host.height else null
+                    if (visible) {
+                        restoreViewerBindings()
+                    } else {
+                        val hostSize = viewerHost?.let { host ->
+                            if (host.width > 0 && host.height > 0) host.width to host.height else null
+                        }
+                        replaceContent(buildViewerPage(preservePreviews = true, fallbackHostSize = hostSize))
                     }
-                    replaceContent(buildViewerPage(preservePreviews = !visible, fallbackHostSize = hostSize))
                 }
                 page == Page.ACTIONS && selected -> {
                     val body = cachedActionsScaffold?.body ?: actionsBody

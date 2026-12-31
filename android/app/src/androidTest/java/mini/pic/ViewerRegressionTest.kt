@@ -1507,6 +1507,37 @@ class ViewerRegressionTest {
         }
     }
 
+    @Test fun photoActionsPlaceRenameBetweenMoveAndRotate() {
+        val prevPics = main { field("viewerPics") as List<*> }
+        val prevIndex = main { field("viewerIndex") as Int }
+        val storageRoot = android.os.Environment.getExternalStorageDirectory()
+        val fakeFolder = File(storageRoot, "Pictures/MiniPicTest")
+        val fakePic = Pic(File(fakeFolder, "sample.jpg").absolutePath, fakeFolder.absolutePath, 0L, 0L)
+        try {
+            val actionTypes = main {
+                MainActivity::class.java.getDeclaredField("viewerPics").apply { isAccessible = true }
+                    .set(activity, listOf(fakePic))
+                MainActivity::class.java.getDeclaredField("viewerIndex").apply { isAccessible = true }
+                    .setInt(activity, 0)
+                val method = MainActivity::class.java.getDeclaredMethod("photoActionTypes").apply { isAccessible = true }
+                (method.invoke(activity) as List<*>).map { (it as Enum<*>).name }
+            }
+            val moveIndex = actionTypes.indexOf("MOVE")
+            val renameIndex = actionTypes.indexOf("RENAME")
+            val rotateIndex = actionTypes.indexOf("ROTATE")
+            assertTrue(moveIndex >= 0)
+            assertEquals(moveIndex + 1, renameIndex)
+            assertEquals(renameIndex + 1, rotateIndex)
+        } finally {
+            main {
+                MainActivity::class.java.getDeclaredField("viewerPics").apply { isAccessible = true }
+                    .set(activity, prevPics)
+                MainActivity::class.java.getDeclaredField("viewerIndex").apply { isAccessible = true }
+                    .setInt(activity, prevIndex)
+            }
+        }
+    }
+
     private fun dispatchScroll(axis: Int, value: Float): Boolean {
         val properties = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE }
         val coords = MotionEvent.PointerCoords().apply { x = 1f; y = 1f; setAxisValue(axis, value) }

@@ -89,6 +89,42 @@ class PhotoVisibilityTest {
         assertNotNull(store.target(File(root, "unopened.png").path, hide = true))
     }
 
+    @Test fun renameSupportsNormalAndHiddenNamesAndRefusesConflicts() = withStorage { root ->
+        val store = PhotoVisibilityFiles(root)
+        val original = File(root, "alpha.png").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+        val existing = File(root, "beta.png").apply { writeText("keep me") }
+        File(root, GALLERY_SIGNATURE).writeText("marker")
+
+        assertNull(store.renameTarget(original.path, "alpha.png"))
+        assertNull(store.renameTarget(original.path, ".hidden"))
+        assertNull(store.renameTarget(original.path, GALLERY_SIGNATURE))
+        assertNull(store.renameTarget(original.path, ".nomedia"))
+
+        val conflictTarget = checkNotNull(store.renameTarget(original.path, "beta.png"))
+        assertEquals(PhotoVisibilityResult.CONFLICT, store.rename(conflictTarget).result)
+        assertArrayEquals(byteArrayOf(7, 8, 9), original.readBytes())
+        assertEquals("keep me", existing.readText())
+
+        val normalTarget = checkNotNull(store.renameTarget(original.path, "renamed.png"))
+        val normalResult = store.rename(normalTarget)
+        assertEquals(PhotoVisibilityResult.DONE, normalResult.result)
+        assertTrue(normalResult.keepEmptyAlbum)
+        assertEquals(File(root, "renamed.png").path, normalResult.photo?.path)
+        assertFalse(original.exists())
+
+        val hideTarget = checkNotNull(store.renameTarget(normalResult.photo!!.path, ".secret.png"))
+        val hideResult = store.rename(hideTarget)
+        assertEquals(PhotoVisibilityResult.DONE, hideResult.result)
+        assertEquals(File(root, ".secret.png").path, hideResult.photo?.path)
+        assertTrue(File(hideResult.photo!!.path).name.startsWith('.'))
+
+        val unhideTarget = checkNotNull(store.renameTarget(hideResult.photo!!.path, "public.png"))
+        val unhideResult = store.rename(unhideTarget)
+        assertEquals(PhotoVisibilityResult.DONE, unhideResult.result)
+        assertEquals(File(root, "public.png").path, unhideResult.photo?.path)
+        assertArrayEquals(byteArrayOf(7, 8, 9), File(root, "public.png").readBytes())
+    }
+
     private fun withStorage(test: (File) -> Unit) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File.createTempFile("photo-visibility", null, context.cacheDir).canonicalFile

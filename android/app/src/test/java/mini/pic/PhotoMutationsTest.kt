@@ -141,4 +141,27 @@ class PhotoMutationsTest {
         )
         assertEquals(listOf(hidden), hideWithHiddenOn.snapshot[albumA])
     }
+
+    @Test fun validatesPhotoRenameNamesIncludingHiddenDotPrefix() {
+        assertEquals("renamed.jpg", validPhotoRenameName("a.jpg", "renamed.jpg"))
+        assertEquals("renamed.JPG", validPhotoRenameName("a.jpg", "  renamed.JPG  "))
+        assertEquals(".a.jpg", validPhotoRenameName("a.jpg", ".a.jpg"))
+        assertEquals(".secret.webp", validPhotoRenameName("a.webp", ".secret.webp"))
+        assertEquals("visible.jpg", validPhotoRenameName(".visible.jpg", "visible.jpg"))
+        assertEquals(".multi.dot.png", validPhotoRenameName("a.png", ".multi.dot.png"))
+
+        assertEquals(null, validPhotoRenameName("a.jpg", "a.jpg"))
+        assertEquals(null, validPhotoRenameName("a.jpg", ""))
+        assertEquals(null, validPhotoRenameName("a.jpg", "   "))
+        assertEquals(null, validPhotoRenameName("a.jpg", "."))
+        assertEquals(null, validPhotoRenameName("a.jpg", ".."))
+        assertEquals(null, validPhotoRenameName("a.jpg", ".jpg"))
+        assertEquals(null, validPhotoRenameName("a.jpg", ".hidden"))
+        assertEquals(null, validPhotoRenameName("a.jpg", "notes.txt"))
+        assertEquals(null, validPhotoRenameName("a.jpg", ".nomedia"))
+        assertEquals(null, validPhotoRenameName("a.jpg", GALLERY_SIGNATURE))
+        assertEquals(null, validPhotoRenameName("a.jpg", "../b.jpg"))
+        assertEquals(null, validPhotoRenameName("a.jpg", "sub/b.jpg"))
+        assertEquals(null, validPhotoRenameName("a.jpg", "a:b.jpg"))
+    }
 }

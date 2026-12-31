@@ -34,9 +34,16 @@
     <string name="updates_no_handler">没有可打开发布页面的应用</string>
     <string name="action_copy">复制</string>
     <string name="action_move">移动</string>
+    <string name="action_rename">重命名</string>
     <string name="action_delete">删除</string>
     <string name="action_rotate">旋转</string>
     <string name="action_set_cover">设为封面</string>
+    <string name="photo_name">文件名</string>
+    <string name="invalid_photo_name">图片文件名无效</string>
+    <string name="photo_renamed">已重命名</string>
+    <string name="photo_renamed_hidden">已重命名并隐藏</string>
+    <string name="photo_renamed_published">已重命名并公开</string>
+    <string name="photo_rename_failed">重命名失败</string>
     <string name="photo_hide">设为隐藏图片</string>
     <string name="photo_publish">设为公开图片</string>
     <string name="photo_hidden">照片已隐藏</string>
