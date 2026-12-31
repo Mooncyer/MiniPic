@@ -2222,7 +2222,7 @@ class MainActivity : Activity() {
                         val targetPhoto = targetRef.get()
                         val activeKey = promoted?.key ?: previewKey
                         val activeCanPromote = promoted?.canPromote ?: previewCanPromote
-                        if (targetPhoto === viewer && viewerIndex == target) {
+                        if (targetPhoto != null && targetPhoto === viewer && viewerIndex == target) {
                             if (drawable == null) {
                                 toast(getString(R.string.image_load_failed))
                             } else {
