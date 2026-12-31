@@ -1595,19 +1595,49 @@ class ViewerRegressionTest {
         await { field("page") == Page.ALBUMS && field("animating") == false }
         assertEquals(listOf(a, b, c), main(visibleFolders))
 
-        // Verify sort dialog cycles directly without nested dialogs.
+        // Verify sort summary uses newline separator, sort dialog has no Done button, and swipe-back cancels it.
         main {
+            val summary = invoke("sortSummaryText") as String
+            assertTrue("Expected newline in sort summary: $summary", summary.contains('\n'))
             invoke("showSortDialog")
             val dialog = field("activeDialog") as android.app.Dialog
             val root = dialog.window!!.decorView
-            val albumBtn = findView(root) {
-                it is android.widget.Button && it.text.toString().startsWith(activity.getString(R.string.sort_albums_label, ""))
-            } as android.widget.Button
+            val contentHost = dialog.findViewById<android.view.ViewGroup>(android.R.id.content)
+            assertTrue(contentHost.getChildAt(0) is GestureFrameLayout)
+            val buttons = mutableListOf<android.widget.Button>()
+            fun collectButtons(view: View) {
+                if (view is android.widget.Button) buttons += view
+                if (view is android.view.ViewGroup) {
+                    for (i in 0 until view.childCount) collectButtons(view.getChildAt(i))
+                }
+            }
+            collectButtons(root)
+            assertEquals(2, buttons.size)
+            val albumBtn = buttons.first {
+                it.text.toString().startsWith(activity.getString(R.string.sort_albums_label, ""))
+            }
             albumBtn.performClick() // MODIFIED_DESC -> MODIFIED_ASC
             assertEquals(SortMode.MODIFIED_ASC.prefValue, prefs.getString("albumSort", null))
-            dialog.dismiss()
         }
         assertEquals(listOf(a, c, b), main(visibleFolders))
+        val dialog = main { field("activeDialog") as android.app.Dialog }
+        val gesture = main { dialog.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0) as GestureFrameLayout }
+        await { gesture.width > 0 && gesture.height > 0 }
+        val width = main { gesture.width.toFloat() }
+        val height = main { gesture.height.toFloat() }
+        val now = SystemClock.uptimeMillis()
+        main {
+            fun send(action: Int, x: Float) {
+                val event = MotionEvent.obtain(now, SystemClock.uptimeMillis(), action, x, height * 0.5f, 0)
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                try { gesture.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            send(MotionEvent.ACTION_DOWN, width * 0.05f)
+            send(MotionEvent.ACTION_MOVE, width * 0.35f)
+            send(MotionEvent.ACTION_MOVE, width * 0.8f)
+            send(MotionEvent.ACTION_UP, width * 0.8f)
+        }
+        await { !dialog.isShowing && field("activeDialog") == null }
     }
 
     private fun dispatchScroll(axis: Int, value: Float): Boolean {

@@ -687,6 +687,7 @@ class MainActivity : Activity() {
                     if (activeDialog === this) activeDialog = null
                 }
             }
+            attachDialogSwipeBack(dialog)
             activeDialog = dialog
             dialog.show()
         } else {
@@ -2551,7 +2552,7 @@ class MainActivity : Activity() {
         showMiniDialog(
             title = R.string.sort_order,
             content = body,
-            actions = listOf(MiniAction(getString(R.string.done), MiniButtonStyle.PRIMARY) {}),
+            actions = emptyList(),
         )
     }
 
@@ -4107,6 +4108,7 @@ class MainActivity : Activity() {
         }.apply {
             setOnDismissListener { if (activeDialog === this) activeDialog = null }
         }
+        attachDialogSwipeBack(dialog)
         activeDialog = dialog
         dialog.show()
     }
@@ -4259,6 +4261,106 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun attachDialogSwipeBack(dialog: Dialog) {
+        val contentHost = dialog.findViewById<ViewGroup>(android.R.id.content) ?: return
+        val card = contentHost.getChildAt(0) ?: return
+        if (card is GestureFrameLayout) return
+        contentHost.clipChildren = false
+        contentHost.clipToPadding = false
+        val cardLp = card.layoutParams
+        contentHost.removeView(card)
+        val dragFrame = MiniDragFrame(horizontal = true)
+        var settleAnimator: android.animation.ValueAnimator? = null
+        var dismissing = false
+        val gesture = GestureFrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            canDragEdge = { left -> left && !dismissing }
+            canDragLeftFullScreen = { false }
+            canDragRightFullScreen = { !dismissing }
+            onEdgeProgress = { dx ->
+                settleAnimator?.cancel()
+                settleAnimator = null
+                dragFrame.schedule(card, dx.coerceAtLeast(0f))
+            }
+            onEdgeRelease = { dx, velocityX, fromLeft, cancelled ->
+                dragFrame.flush()
+                val span = width.coerceAtLeast(1).toFloat()
+                val threshold = (span * 0.25f)
+                    .coerceIn(dp(EDGE_SWIPE_MIN_THRESHOLD_DP), dp(EDGE_SWIPE_MAX_THRESHOLD_DP))
+                val triggered = fromLeft && !cancelled && shouldTriggerEdgeSwipe(
+                    dx = dx,
+                    velocityX = velocityX,
+                    fromLeft = true,
+                    distanceThreshold = threshold,
+                    flingVelocity = dp(EDGE_SWIPE_FLING_VELOCITY_DP),
+                    minFlingDistance = dp(EDGE_SWIPE_FLING_MIN_DISTANCE_DP),
+                    cancelVelocity = dp(EDGE_SWIPE_CANCEL_VELOCITY_DP),
+                )
+                val startX = card.translationX
+                if (triggered) {
+                    dismissing = true
+                    val duration = MiniTransitions.settleDuration(
+                        remaining = span - startX,
+                        span = span,
+                        fullMs = tokens.motion.pageExitMs.toLong(),
+                        minMs = tokens.motion.minSettleMs.toLong(),
+                    )
+                    val cancelNow = {
+                        if (dialog.isShowing) {
+                            dialog.window?.setWindowAnimations(0)
+                            dialog.cancel()
+                        }
+                    }
+                    if (!MiniTransitions.isEnabled(this@MainActivity) || duration <= 0L) {
+                        cancelNow()
+                    } else {
+                        MiniTransitions.settle(
+                            card,
+                            horizontal = true,
+                            target = span,
+                            durationMs = duration,
+                            interpolator = MiniTransitions.interpolator(tokens.motion.enterEasing),
+                            onEnd = cancelNow,
+                        )
+                    }
+                } else {
+                    val duration = MiniTransitions.settleDuration(
+                        remaining = startX,
+                        span = span,
+                        fullMs = tokens.motion.pageExitMs.toLong(),
+                        minMs = tokens.motion.minSettleMs.toLong(),
+                    )
+                    if (!MiniTransitions.isEnabled(this@MainActivity) || duration <= 0L || abs(startX) < 0.5f) {
+                        card.translationX = 0f
+                    } else {
+                        settleAnimator = android.animation.ValueAnimator.ofFloat(startX, 0f).apply {
+                            this.duration = duration
+                            interpolator = MiniTransitions.interpolator(tokens.motion.standardEasing)
+                            addUpdateListener { card.translationX = it.animatedValue as Float }
+                            addListener(object : android.animation.AnimatorListenerAdapter() {
+                                override fun onAnimationEnd(animation: android.animation.Animator) {
+                                    if (settleAnimator === animation) settleAnimator = null
+                                }
+                            })
+                            start()
+                        }
+                    }
+                }
+            }
+            addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    settleAnimator?.cancel()
+                    settleAnimator = null
+                    dragFrame.cancel()
+                }
+            })
+            addView(card, FrameLayout.LayoutParams(-1, -2))
+        }
+        contentHost.addView(gesture, cardLp)
+    }
+
     private fun showMiniDialog(
         title: Int,
         message: Int? = null,
@@ -4284,6 +4386,7 @@ class MainActivity : Activity() {
                 if (activeDialog === this) activeDialog = null
             }
         }
+        attachDialogSwipeBack(dialog)
         activeDialog = dialog
         dialog.show()
         return dialog

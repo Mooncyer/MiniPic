@@ -107,7 +107,7 @@
     <string name="album_pinned">Album pinned</string>
     <string name="album_unpinned">Album unpinned</string>
     <string name="sort_order">Sort order</string>
-    <string name="sort_summary">Albums: %1$s · Photos: %2$s</string>
+    <string name="sort_summary">Albums: %1$s\nPhotos: %2$s</string>
     <string name="sort_albums_label">Albums: %1$s</string>
     <string name="sort_photos_label">Photos: %1$s</string>
     <string name="sort_mode_modified_desc">Modified ↓</string>
@@ -119,5 +119,4 @@
     <string name="sort_mode_size_desc">Size ↓</string>
     <string name="sort_mode_size_asc">Size ↑</string>
     <string name="sort_manga_note">Manga mode always sorts by file name</string>
-    <string name="done">Done</string>
 </resources>

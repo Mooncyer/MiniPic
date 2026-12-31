@@ -105,7 +105,7 @@
     <string name="album_pinned">已置顶</string>
     <string name="album_unpinned">已取消置顶</string>
     <string name="sort_order">排序方式</string>
-    <string name="sort_summary">相册：%1$s · 图片：%2$s</string>
+    <string name="sort_summary">相册：%1$s\n图片：%2$s</string>
     <string name="sort_albums_label">相册：%1$s</string>
     <string name="sort_photos_label">图片：%1$s</string>
     <string name="sort_mode_modified_desc">修改时间 ↓</string>
@@ -117,5 +117,4 @@
     <string name="sort_mode_size_desc">大小 ↓</string>
     <string name="sort_mode_size_asc">大小 ↑</string>
     <string name="sort_manga_note">漫画模式下始终按文件名排序</string>
-    <string name="done">完成</string>
 </resources>

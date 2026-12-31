@@ -6,6 +6,7 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.SeekBar
 import kotlin.math.abs
@@ -32,10 +33,11 @@ internal fun shouldTriggerEdgeSwipe(
     return signedDx >= minFlingDistance && signedVelocity >= flingVelocity
 }
 
-/** Edge-swipe and full-screen left-swipe container with velocity tracking and SeekBar protection. */
+/** Edge-swipe and full-screen horizontal-swipe container with velocity tracking and control protection. */
 class GestureFrameLayout(context: Context) : FrameLayout(context) {
     var canDragEdge: ((Boolean) -> Boolean)? = null
     var canDragLeftFullScreen: (() -> Boolean)? = null
+    var canDragRightFullScreen: (() -> Boolean)? = null
     var onEdgeProgress: ((Float) -> Unit)? = null
     var onEdgeRelease: ((Float, Float, Boolean, Boolean) -> Unit)? = null
     var beforeTouchDown: (() -> Unit)? = null
@@ -44,6 +46,7 @@ class GestureFrameLayout(context: Context) : FrameLayout(context) {
     private var downY = 0f
     private var edge = 0
     private var fullScreenLeft = false
+    private var fullScreenRight = false
     private var dragging = false
     private var velocityTracker: VelocityTracker? = null
     private val location = IntArray(2)
@@ -60,10 +63,15 @@ class GestureFrameLayout(context: Context) : FrameLayout(context) {
                 downY = event.y
                 dragging = false
                 fullScreenLeft = false
+                fullScreenRight = false
                 edge = when {
                     event.x < edgeWidth && canDragEdge?.invoke(true) == true -> 1
                     event.x > width - edgeWidth && canDragEdge?.invoke(false) == true -> -1
-                    !hitsSeekBar(this, event.rawX, event.rawY) && canDragLeftFullScreen?.invoke() == true -> {
+                    !hitsProtectedControl(this, event.rawX, event.rawY) && canDragRightFullScreen?.invoke() == true -> {
+                        fullScreenRight = true
+                        1
+                    }
+                    !hitsProtectedControl(this, event.rawX, event.rawY) && canDragLeftFullScreen?.invoke() == true -> {
                         fullScreenLeft = true
                         -1
                     }
@@ -80,6 +88,7 @@ class GestureFrameLayout(context: Context) : FrameLayout(context) {
                 if (!dragging) {
                     edge = 0
                     fullScreenLeft = false
+                    fullScreenRight = false
                     resetVelocity()
                 }
             }
@@ -88,6 +97,7 @@ class GestureFrameLayout(context: Context) : FrameLayout(context) {
         if (event.actionMasked == MotionEvent.ACTION_UP && !dragging) {
             edge = 0
             fullScreenLeft = false
+            fullScreenRight = false
             resetVelocity()
         }
         return handled
@@ -98,18 +108,21 @@ class GestureFrameLayout(context: Context) : FrameLayout(context) {
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> if (!dragging) {
                 edge = 0
                 fullScreenLeft = false
+                fullScreenRight = false
                 resetVelocity()
             }
             MotionEvent.ACTION_MOVE -> if (edge != 0) {
                 val signedDx = (event.x - downX) * edge
                 val absDx = abs(event.x - downX)
                 val dy = abs(event.y - downY)
-                val horizontalRatio = if (fullScreenLeft) 1.4f else 1.25f
-                if ((fullScreenLeft && signedDx < -slop) ||
-                    (dy > slop && absDx <= dy * (if (fullScreenLeft) 1.1f else 1.0f))
+                val fullScreen = fullScreenLeft || fullScreenRight
+                val horizontalRatio = if (fullScreen) 1.4f else 1.25f
+                if ((fullScreen && signedDx < -slop) ||
+                    (dy > slop && absDx <= dy * (if (fullScreen) 1.1f else 1.0f))
                 ) {
                     edge = 0
                     fullScreenLeft = false
+                    fullScreenRight = false
                     resetVelocity()
                 } else if (signedDx > slop && absDx > dy * horizontalRatio) {
                     dragging = true
@@ -148,6 +161,7 @@ class GestureFrameLayout(context: Context) : FrameLayout(context) {
                 }
                 edge = 0
                 fullScreenLeft = false
+                fullScreenRight = false
                 dragging = false
                 resetVelocity()
                 if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
@@ -161,16 +175,16 @@ class GestureFrameLayout(context: Context) : FrameLayout(context) {
         velocityTracker = null
     }
 
-    private fun hitsSeekBar(view: View, rawX: Float, rawY: Float): Boolean {
+    private fun hitsProtectedControl(view: View, rawX: Float, rawY: Float): Boolean {
         if (!view.isShown) return false
-        if (view is SeekBar) {
+        if (view is SeekBar || view is EditText) {
             view.getLocationOnScreen(location)
             return rawX >= location[0] && rawX <= location[0] + view.width &&
                 rawY >= location[1] && rawY <= location[1] + view.height
         }
         if (view is ViewGroup) {
             for (i in view.childCount - 1 downTo 0) {
-                if (hitsSeekBar(view.getChildAt(i), rawX, rawY)) return true
+                if (hitsProtectedControl(view.getChildAt(i), rawX, rawY)) return true
             }
         }
         return false
