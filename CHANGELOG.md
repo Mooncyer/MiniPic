@@ -5,8 +5,10 @@ MiniPic follows a lightweight release history. Detailed device and verification 
 ## [0.2.1-Beta] - 2026-12-30
 
 - 普通看图页切图刚性对齐：移除 `pageEntryBias` 引起的入场信箱图内部反向偏移，切换时上下两张图片（含放大/平移后的上一张原视觉状态）保持恒定间距与相对静止。
-- 预解码命中率与流畅度优化：`neighborPreviewBytes()` 内存上限与预览窗口解码上限保持一致（按视口尺寸 `4 B/px`，上限 `8,000,000 px`）；`takeViewerPreview()` 复用 `cachedTimestampMatches()` 修复 MediaStore 秒级时间戳失配；API 28+ 预解码及预算内静态图前台解码统一为 sRGB 软件位图（避免广色域超预算与切出重解码）；API < 28 支持满适屏预览直接提升；切走当前图时直接零拷贝复用其不可变位图至邻图缓存（减少一次后台重解码）；`viewerPrefetchIo` 优先级调整为 `THREAD_PRIORITY_DEFAULT + THREAD_PRIORITY_LESS_FAVORABLE` 避免被后台 cgroup 限流。
-- 修复慢解码重复切图卡死：松手切向尚未解码完成的大图时平滑回弹回 `0f`，避免页面停在半屏造成下半屏触摸死区；补充 `prepareViewerForTouch()` 残余位移重置与 `animate().cancel()` 防止动画冲突；前台解码引入 `ForegroundDecodeWork` 去重复用，重复下滑请求同一大图时直接复用在途解码任务而不再取消重排；未绑定回调但完成的邻图若符合预算亦自动入缓存。
+- 预解码命中率与流畅度优化：`neighborPreviewBytes()` 内存上限与预览窗口解码上限保持一致（按视口尺寸 `4 B/px`，上限 `8,000,000 px`）；`takeViewerPreview()` 复用 `cachedTimestampMatches()` 修复 MediaStore 秒级时间戳失配；API 28+ 预解码及预算内静态图前台解码统一为 sRGB 软件位图；API < 28 支持满适屏预览直接提升；切走当前图时直接零拷贝复用其不可变位图至邻图缓存；`viewerPrefetchIo` 优先级调整为 `THREAD_PRIORITY_DEFAULT + THREAD_PRIORITY_LESS_FAVORABLE` 避免被后台 cgroup 限流。
+- 占位页立即切换与并行解码：触摸及表冠切向未解码完的图片时不再等待或回弹，直接播放动画切至占位页（若有低清预览/动图首帧则直接复用），解码完毕后立即渲染（支持动画途中与离场途中渲染）；`imageIo` 升级为 `2..4` 线程并行解码池，同时支持多张占位页并行解码并复用在途任务。
+- 设置页与操作页实时拖动悬停预览：主页左滑进入设置页与看图页左滑进入操作页统一使用 `MiniDragFrame` 与 `pushHorizontal` 同源 Z 序/缓动/时长，拖动过程中实时跟手悬停预览；操作页新增预热缓存与原地标题/按钮差量更新，冷启动拖动时先挂载轻壳并在首帧填充按钮。
+- 漫画模式动态解码窗口：将硬编码 `MANGA_BITMAP_KEEP_RADIUS = 2` 替换为按实际视口高度、缩放倍数和页面几何计算的动态加载/滞回保留窗口（同时保底小屏 `minRadius = 2`），解决长屏（≥16:9）、横图多格及缩小时底部留空与边界抖动问题。
 
 ## [0.2.0] - 2026-12-30
 

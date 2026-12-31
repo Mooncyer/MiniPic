@@ -24,7 +24,58 @@ import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-private const val MANGA_BITMAP_KEEP_RADIUS = 2
+internal const val MANGA_MIN_KEEP_RADIUS = 2
+private const val MANGA_LOAD_PREFETCH_SCREENS = 1f
+private const val MANGA_KEEP_PREFETCH_SCREENS = 1.25f
+
+internal fun findFirstIntersectingMangaPage(pageTops: FloatArray, pageCount: Int, contentY: Float): Int {
+    var low = 0
+    var high = pageCount
+    while (low < high) {
+        val mid = (low + high) ushr 1
+        if (pageTops[mid + 1] < contentY) low = mid + 1 else high = mid
+    }
+    return low.coerceAtMost(pageCount)
+}
+
+internal fun findLastIntersectingMangaPage(pageTops: FloatArray, pageCount: Int, contentY: Float): Int {
+    var low = 0
+    var high = pageCount - 1
+    var result = 0
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        if (pageTops[mid] <= contentY) {
+            result = mid
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    return result
+}
+
+internal fun mangaPageWindow(
+    pageTops: FloatArray,
+    pageCount: Int,
+    contentOffset: Float,
+    viewportHeight: Int,
+    zoom: Float,
+    prefetchAboveScreens: Float,
+    prefetchBelowScreens: Float,
+    centerPage: Int = -1,
+    minRadius: Int = 0,
+): IntRange {
+    if (pageCount <= 0) return IntRange.EMPTY
+    val safeZoom = zoom.coerceAtLeast(0.01f)
+    val viewH = viewportHeight.coerceAtLeast(1).toFloat()
+    val minTop = (contentOffset - viewH * prefetchAboveScreens).coerceAtLeast(0f) / safeZoom
+    val maxBottom = (contentOffset + viewH * (1f + prefetchBelowScreens)) / safeZoom
+    val firstInWindow = findFirstIntersectingMangaPage(pageTops, pageCount, minTop).coerceIn(0, pageCount - 1)
+    val lastInWindow = findLastIntersectingMangaPage(pageTops, pageCount, maxBottom).coerceIn(firstInWindow, pageCount - 1)
+    val low = if (centerPage >= 0 && minRadius > 0) minOf(firstInWindow, centerPage - minRadius) else firstInWindow
+    val high = if (centerPage >= 0 && minRadius > 0) maxOf(lastInWindow, centerPage + minRadius) else lastInWindow
+    return low.coerceIn(0, pageCount - 1)..high.coerceIn(0, pageCount - 1)
+}
 
 interface ViewerSurface {
     fun isAtFitScale(): Boolean
@@ -128,12 +179,9 @@ class MangaView(
             paint.textAlign = Paint.Align.LEFT
             return
         }
-        val visibleTop = contentOffset - height
-        val visibleBottom = contentOffset + height * 2f
+        val loadRange = currentLoadRange()
         var visiblePage = -1
-        val first = findFirstIntersecting((visibleTop / zoom).coerceAtLeast(0f))
-        var index = first
-        while (index < pages.size && pageTops[index] * zoom <= visibleBottom) {
+        for (index in loadRange) {
             val top = pageTops[index] * zoom
             val bottom = pageTops[index + 1] * zoom
             if (bottom >= contentOffset && visiblePage < 0) visiblePage = index
@@ -145,7 +193,6 @@ class MangaView(
                     canvas.drawBitmap(bitmap, null, drawRect, paint)
                 }
             }
-            index++
         }
         if (visiblePage != currentPage) {
             currentPage = visiblePage
@@ -420,25 +467,32 @@ class MangaView(
         for (index in pages.indices) pageTops[index + 1] = pageTops[index] + pageHeight(metrics[index])
     }
 
-    private fun findFirstIntersecting(contentY: Float): Int {
-        var low = 0
-        var high = pages.size
-        while (low < high) {
-            val mid = (low + high) ushr 1
-            if (pageTops[mid + 1] < contentY) low = mid + 1 else high = mid
-        }
-        return low.coerceAtMost(pages.size)
-    }
+    private fun currentLoadRange(): IntRange = mangaPageWindow(
+        pageTops = pageTops,
+        pageCount = pages.size,
+        contentOffset = contentOffset,
+        viewportHeight = height,
+        zoom = zoom,
+        prefetchAboveScreens = MANGA_LOAD_PREFETCH_SCREENS,
+        prefetchBelowScreens = MANGA_LOAD_PREFETCH_SCREENS,
+    )
+
+    private fun currentKeepRange(center: Int = currentPage): IntRange = mangaPageWindow(
+        pageTops = pageTops,
+        pageCount = pages.size,
+        contentOffset = contentOffset,
+        viewportHeight = height,
+        zoom = zoom,
+        prefetchAboveScreens = MANGA_KEEP_PREFETCH_SCREENS,
+        prefetchBelowScreens = MANGA_KEEP_PREFETCH_SCREENS,
+        centerPage = center,
+        minRadius = MANGA_MIN_KEEP_RADIUS,
+    )
 
     private fun scheduleVisibleLoads() {
         if (width <= 0 || pages.isEmpty() || !layoutReady) return
-        val minTop = (contentOffset - height).coerceAtLeast(0f) / zoom
-        val maxBottom = (contentOffset + height * 2f) / zoom
-        val first = findFirstIntersecting(minTop)
-        var index = first
-        while (index < pages.size && pageTops[index] <= maxBottom) {
+        for (index in currentLoadRange()) {
             requestBitmap(index)
-            index++
         }
     }
 
@@ -459,7 +513,7 @@ class MangaView(
                 bitmapFutures.remove(index)
                 if (token != generation || !isAttachedToWindow) return@post
                 if (bitmap != null) {
-                    if (currentPage >= 0 && abs(index - currentPage) > MANGA_BITMAP_KEEP_RADIUS) {
+                    if (index !in currentKeepRange()) {
                         return@post
                     }
                     bitmaps[index] = bitmap
@@ -472,11 +526,12 @@ class MangaView(
     }
 
     private fun evictFarBitmaps(center: Int) {
-        if (center < 0) return
+        if (!layoutReady || pages.isEmpty()) return
+        val keep = currentKeepRange(center)
         val iterator = bitmaps.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (abs(entry.key - center) > MANGA_BITMAP_KEEP_RADIUS) {
+            if (entry.key !in keep) {
                 bitmapScales.remove(entry.key)
                 iterator.remove()
             }

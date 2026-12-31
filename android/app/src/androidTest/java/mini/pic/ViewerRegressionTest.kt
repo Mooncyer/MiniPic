@@ -101,21 +101,23 @@ class ViewerRegressionTest {
         val list = listOf(pics[0], Pic(gif.absolutePath, dir.absolutePath, 0L, gif.length()), pics[2])
         main { show(list, 0) }
         awaitImage(0, list)
+        val executor = main { field("imageIo") as java.util.concurrent.ThreadPoolExecutor }
+        val poolSize = executor.maximumPoolSize
         val blocker = java.util.concurrent.CountDownLatch(1)
-        val started = java.util.concurrent.CountDownLatch(1)
-        val executor = main { field("imageIo") as java.util.concurrent.ExecutorService }
-        executor.submit { started.countDown(); blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        val started = java.util.concurrent.CountDownLatch(poolSize)
+        main { invoke("clearViewerPrefetch") }
+        repeat(poolSize) { executor.submit { started.countDown(); blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) } }
         try {
             assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS))
             main {
                 dispatchScroll(MotionEvent.AXIS_VSCROLL, -400f)
-                assertEquals(1, field("pendingViewerIndex"))
+                assertEquals(1, field("viewerIndex"))
+                assertNull(field("pendingViewerIndex"))
                 assertEquals(1, field("queuedViewerSteps"))
-                assertEquals(0, field("viewerIndex"))
-                assertEquals(Uri.fromFile(File(list[0].path)), invoke("currentUri"))
+                assertFalse(photo().hasImage())
+                assertEquals(Uri.fromFile(File(list[1].path)), invoke("currentUri"))
             }
         } finally { blocker.countDown() }
-        await { field("viewerIndex") == 1 && drawable(photo()) is Animatable }
         awaitImage(2, list)
     }
 
@@ -219,18 +221,21 @@ class ViewerRegressionTest {
         awaitImage(1, pics)
     }
 
-    @Test fun touchCancelsUncommittedCrownIntent() {
+    @Test fun touchCancelsQueuedCrownSteps() {
         val gif = File(dir, "fit-small.gif")
         val list = listOf(pics[0], Pic(gif.absolutePath, dir.absolutePath, 0L, gif.length()), pics[2])
         main { show(list, 0) }
         awaitImage(0, list)
+        val executor = main { field("imageIo") as java.util.concurrent.ThreadPoolExecutor }
+        val poolSize = executor.maximumPoolSize
         val blocker = java.util.concurrent.CountDownLatch(1)
-        val executor = main { field("imageIo") as java.util.concurrent.ExecutorService }
-        executor.submit { blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        main { invoke("clearViewerPrefetch") }
+        repeat(poolSize) { executor.submit { blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) } }
         try {
             main {
                 dispatchScroll(MotionEvent.AXIS_VSCROLL, -400f)
-                assertEquals(1, field("pendingViewerIndex"))
+                assertEquals(1, field("viewerIndex"))
+                assertEquals(1, field("queuedViewerSteps"))
                 val now = SystemClock.uptimeMillis()
                 touch(MotionEvent.ACTION_DOWN, now, 250f)
                 dispatchScroll(MotionEvent.AXIS_VSCROLL, -200f)
@@ -239,7 +244,7 @@ class ViewerRegressionTest {
                 assertNull(field("pendingViewerIndex"))
             }
         } finally { blocker.countDown() }
-        awaitImage(0, list)
+        await { field("viewerIndex") == 1 && drawable(photo()) is Animatable }
     }
 
     private fun previewReady(pic: Pic): Boolean = (field("viewerPreviewCache") as Map<*, *>).containsKey(pic.path)
@@ -349,16 +354,17 @@ class ViewerRegressionTest {
         touch(MotionEvent.ACTION_UP, now, 150f)
     }
 
-    @Test fun failedLoadKeepsVisibleImageAndUri() {
+    @Test fun failedLoadShowsPlaceholderAndAllowsSteppingBack() {
         val list = pics + Pic(File(dir, "missing.png").absolutePath, dir.absolutePath, 0L)
         main { show(list, 5) }
         awaitImage(5, list)
         main { step(1) }
-        await { field("pendingViewerIndex") == null }
-        assertEquals(5, main { field("viewerIndex") })
-        assertTrue(main { photo().hasImage() })
-        assertEquals("frame-5.png", main { photo().contentDescription })
-        assertEquals(Uri.fromFile(File(pics[5].path)), main { invoke("currentUri") })
+        await { field("viewerIndex") == 6 && field("viewerTransitionDirection") == 0 && (field("parallelDecodes") as Map<*, *>).isEmpty() }
+        assertEquals(6, main { field("viewerIndex") })
+        assertFalse(main { photo().hasImage() })
+        assertEquals("missing.png", main { photo().contentDescription })
+        main { step(-1) }
+        awaitImage(5, list)
     }
 
     @Test fun leavingDuringLoadRejectsLateCommit() {
@@ -1311,49 +1317,118 @@ class ViewerRegressionTest {
         }
     }
 
-    @Test fun slowDecodeSettlesBackWithoutDeadZoneAndReusesInFlightTask() {
+    @Test fun slowDecodeCommitsPlaceholderImmediatelyAndDecodesInParallel() {
         val blocker = java.util.concurrent.CountDownLatch(1)
-        val started = java.util.concurrent.CountDownLatch(1)
-        val imagePool = main { field("imageIo") as java.util.concurrent.ExecutorService }
+        val imagePool = main { field("imageIo") as java.util.concurrent.ThreadPoolExecutor }
+        val poolSize = imagePool.maximumPoolSize
+        val started = java.util.concurrent.CountDownLatch(poolSize)
         val prefetchPool = main { field("viewerPrefetchIo") as java.util.concurrent.ExecutorService }
         main {
             invoke("clearViewerPrefetch")
             repeat(2) { prefetchPool.submit { blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) } }
-            imagePool.submit { started.countDown(); blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+            repeat(poolSize) { imagePool.submit { started.countDown(); blocker.await(5, java.util.concurrent.TimeUnit.SECONDS) } }
         }
+        var placeholder1: PhotoView? = null
+        var placeholder2: PhotoView? = null
         try {
             assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS))
             val h = main { photo().height.toFloat() }
             var now = SystemClock.uptimeMillis()
             main {
+                val outgoing = photo()
                 touch(MotionEvent.ACTION_DOWN, now, h * .70f)
                 touch(MotionEvent.ACTION_MOVE, now, h * .25f)
-                assertTrue(photo().translationY < -1f)
                 touch(MotionEvent.ACTION_UP, now, h * .25f)
-                assertEquals(1, field("pendingViewerIndex"))
-            }
-            await { kotlin.math.abs(photo().translationY) < 1f }
-            val firstFuture = main {
-                val work = field("activeForegroundDecode")
-                assertNotNull(work)
-                work!!.javaClass.getDeclaredField("future").apply { isAccessible = true }.get(work)
+                placeholder1 = photo()
+                assertNotSame(outgoing, placeholder1)
+                assertEquals(1, field("viewerIndex"))
+                assertNull(field("pendingViewerIndex"))
+                assertFalse(placeholder1!!.hasImage())
+                assertEquals(1, field("viewerTransitionDirection"))
             }
             now = SystemClock.uptimeMillis()
             main {
                 touch(MotionEvent.ACTION_DOWN, now, h * .85f)
                 touch(MotionEvent.ACTION_MOVE, now, h * .35f)
-                assertTrue("Bottom-half touch should still drag photo", photo().translationY < -1f)
                 touch(MotionEvent.ACTION_UP, now, h * .35f)
-                assertEquals(1, field("pendingViewerIndex"))
-                val secondWork = field("activeForegroundDecode")
-                assertNotNull(secondWork)
-                val secondFuture = secondWork!!.javaClass.getDeclaredField("future").apply { isAccessible = true }.get(secondWork)
-                assertSame("Re-swiping same slow image should reuse in-flight decode", firstFuture, secondFuture)
+                placeholder2 = photo()
+                assertNotSame(placeholder1, placeholder2)
+                assertEquals(2, field("viewerIndex"))
+                assertFalse(placeholder2!!.hasImage())
+                val inFlight = field("parallelDecodes") as Map<*, *>
+                assertTrue(inFlight.containsKey(pics[1].path))
+                assertTrue(inFlight.containsKey(pics[2].path))
             }
         } finally {
             blocker.countDown()
         }
-        awaitImage(1, pics)
+        await { photo() === placeholder2 && placeholder2!!.hasImage() && placeholder2!!.alpha == 1f }
+        awaitImage(2, pics)
+    }
+
+    @Test fun settingsSwipeShowsLivePreviewAndMatchesButtonPush() {
+        main { invoke("showAlbums") }
+        await { field("cachedSettingsPage") != null }
+        val settings = main { field("cachedSettingsPage") as View }
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        val width = main { root.width.toFloat() }
+        val height = main { root.height.toFloat() }
+        fun send(action: Int, down: Long, x: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, height * .5f, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { root.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        var now = SystemClock.uptimeMillis()
+        main {
+            send(MotionEvent.ACTION_DOWN, now, width - 3f)
+            send(MotionEvent.ACTION_MOVE, now, width * .55f)
+        }
+        await {
+            root.childCount == 2 &&
+                root.getChildAt(1) === settings &&
+                kotlin.math.abs(settings.translationX - (width + root.getChildAt(0).translationX)) < 1f
+        }
+        main { send(MotionEvent.ACTION_CANCEL, now, width * .55f) }
+        await { root.childCount == 1 && root.getChildAt(0).translationX == 0f && field("cachedSettingsPage") === settings }
+        now = SystemClock.uptimeMillis()
+        main {
+            send(MotionEvent.ACTION_DOWN, now, width - 3f)
+            send(MotionEvent.ACTION_MOVE, now, width * .50f)
+            send(MotionEvent.ACTION_UP, now, width * .50f)
+        }
+        await { field("page") == Page.SETTINGS && root.childCount == 1 && root.getChildAt(0) === settings && settings.translationX == 0f }
+    }
+
+    @Test fun viewerLeftSwipeShowsActionsLivePreviewAndReusesCache() {
+        await { field("cachedActionsPage") != null }
+        val actions = main { field("cachedActionsPage") as View }
+        val root = main { field("stableRoot") as android.view.ViewGroup }
+        val width = main { root.width.toFloat() }
+        val height = main { root.height.toFloat() }
+        fun send(action: Int, down: Long, x: Float) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, height * .5f, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { root.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        var now = SystemClock.uptimeMillis()
+        main {
+            send(MotionEvent.ACTION_DOWN, now, width - 3f)
+            send(MotionEvent.ACTION_MOVE, now, width * .55f)
+        }
+        await {
+            root.childCount == 2 &&
+                root.getChildAt(1) === actions &&
+                kotlin.math.abs(actions.translationX - (width + root.getChildAt(0).translationX)) < 1f
+        }
+        main { send(MotionEvent.ACTION_CANCEL, now, width * .55f) }
+        await { root.childCount == 1 && field("page") == Page.VIEWER && field("cachedActionsPage") === actions }
+        now = SystemClock.uptimeMillis()
+        main {
+            send(MotionEvent.ACTION_DOWN, now, width - 3f)
+            send(MotionEvent.ACTION_MOVE, now, width * .50f)
+            send(MotionEvent.ACTION_UP, now, width * .50f)
+        }
+        await { field("page") == Page.ACTIONS && root.childCount == 1 && root.getChildAt(0) === actions && actions.translationX == 0f }
     }
 
     private fun dispatchScroll(axis: Int, value: Float): Boolean {

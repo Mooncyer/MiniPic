@@ -32,7 +32,9 @@ import mini.ui.CrownMode
 import mini.ui.MiniAction
 import mini.ui.MiniButtonStyle
 import mini.ui.MiniConfirmStyle
+import mini.ui.MiniDragFrame
 import mini.ui.MiniLayout
+import mini.ui.MiniPageScaffold
 import mini.ui.MiniStatus
 import mini.ui.MiniTokens
 import mini.ui.MiniTransitions
@@ -96,8 +98,9 @@ class MainActivity : Activity() {
     private val fileIo get() = AppExecutors.fileIo
     private val coverIo = Executors.newFixedThreadPool(2)
     private val viewerIo = Executors.newSingleThreadExecutor()
+    private val parallelDecodeThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
     private val imageIo = java.util.concurrent.ThreadPoolExecutor(
-        1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        parallelDecodeThreads, parallelDecodeThreads, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
         java.util.concurrent.LinkedBlockingQueue<Runnable>()
     )
     private val coverCache = object : LruCache<String, Bitmap>(COVER_CACHE_MAX_BYTES) {
@@ -175,6 +178,9 @@ class MainActivity : Activity() {
     private var cachedSettingsPage: View? = null
     private var cachedViewerPage: View? = null
     private var cachedActionsPage: View? = null
+    private var cachedActionsScaffold: MiniPageScaffold? = null
+    private var cachedActionsTitleView: TextView? = null
+    private var cachedActionsSignature: List<PhotoAction>? = null
     private var albumsSelectionDirty = false
     private var selectBody: LinearLayout? = null
     private var selectRows = linkedMapOf<String, MotionSwitchRow>()
@@ -184,17 +190,17 @@ class MainActivity : Activity() {
     private var pickerEmptyView: View? = null
     private var actionsBody: LinearLayout? = null
     private val settingsWarmup = Runnable { prewarmSettingsPage() }
+    private val actionsWarmup = Runnable { prewarmActionsPage() }
+    private var pendingActionsPopulate: Runnable? = null
     private var horizontalDragView: View? = null
     private var horizontalGestureActive = false
     private var edgeUnderlayView: View? = null
     private var edgeUnderlayPage: Page? = null
     private var edgeUnderlayFromCache = false
+    private var edgeUnderlayForward = false
     private var edgeSettleAnimator: android.animation.ValueAnimator? = null
-    private var pendingEdgeTop: View? = null
-    private var pendingEdgeUnderlay: View? = null
-    private var pendingEdgeOffset = 0f
-    private var edgeDragScheduled = false
-    private val edgeDragFrame = Runnable { applyPendingEdgeDrag() }
+    private val edgeTopDragFrame = MiniDragFrame(horizontal = true)
+    private val edgePreviewDragFrame = MiniDragFrame(horizontal = true)
     private var backCallback: OnBackInvokedCallback? = null
     private var backCallbackRegistered = false
     private var pendingRestoreState: PendingRestore? = null
@@ -233,6 +239,84 @@ class MainActivity : Activity() {
             return cached
         }
         return buildSettingsPage(activate = activate).also { cachedSettingsPage = it }
+    }
+
+    private fun scheduleActionsWarmup() {
+        if (cachedActionsPage == null && !isFinishing && !isDestroyed) {
+            stableRoot.removeCallbacks(actionsWarmup)
+            stableRoot.postDelayed(actionsWarmup, 300L)
+        }
+    }
+
+    private fun prewarmActionsPage() {
+        if (page != Page.VIEWER || cachedActionsPage != null || isFinishing || isDestroyed) return
+        actionsPage(activate = false, deferButtonsIfCold = false)
+    }
+
+    private fun discardActionsCache() {
+        stableRoot.removeCallbacks(actionsWarmup)
+        pendingActionsPopulate?.let { callback ->
+            cachedActionsPage?.removeCallbacks(callback)
+            pendingActionsPopulate = null
+        }
+        cachedActionsPage = null
+        cachedActionsScaffold = null
+        cachedActionsTitleView = null
+        cachedActionsSignature = null
+    }
+
+    private fun flushPendingActionsPopulate() {
+        val pending = pendingActionsPopulate ?: return
+        cachedActionsPage?.removeCallbacks(pending)
+        pendingActionsPopulate = null
+        pending.run()
+    }
+
+    private fun actionsPage(activate: Boolean = true, deferButtonsIfCold: Boolean = false): View {
+        val cached = cachedActionsPage
+        val scaffold = cachedActionsScaffold
+        if (cached != null && scaffold != null) {
+            if (!deferButtonsIfCold) flushPendingActionsPopulate()
+            cachedActionsTitleView?.text = currentPhotoTitle()
+            if (pendingActionsPopulate == null) {
+                val types = photoActionTypes()
+                if (cachedActionsSignature != types) populateActionsBody(scaffold.body, types)
+            }
+            actionsScroll = scaffold.scroll
+            actionsBody = scaffold.body
+            scaffold.scroll.scrollTo(0, 0)
+            if (activate) page = Page.ACTIONS
+            MiniTransitions.cancelAndReset(cached)
+            if (activate) syncCrownTarget()
+            return cached
+        }
+        if (activate) page = Page.ACTIONS
+        val built = ui.actionPage(
+            actions = emptyList(),
+            title = currentPhotoTitle(),
+            leadingAction = backButton(),
+        )
+        cachedActionsPage = built.page
+        cachedActionsScaffold = built
+        cachedActionsTitleView = (built.header as? ViewGroup)?.getChildAt(1) as? TextView
+        cachedActionsSignature = null
+        actionsScroll = built.scroll
+        actionsBody = built.body
+        if (deferButtonsIfCold) {
+            val populate = Runnable {
+                if (cachedActionsScaffold === built && !isFinishing && !isDestroyed) {
+                    cachedActionsTitleView?.text = currentPhotoTitle()
+                    populateActionsBody(built.body, photoActionTypes())
+                    pendingActionsPopulate = null
+                }
+            }
+            pendingActionsPopulate = populate
+            built.page.postOnAnimation(populate)
+        } else {
+            populateActionsBody(built.body, photoActionTypes())
+        }
+        if (activate) syncCrownTarget()
+        return built.page
     }
 
     private fun dismissActiveDialog() {
@@ -448,7 +532,7 @@ class MainActivity : Activity() {
         pendingRestoreState = null
         clearEdgeUnderlay(returnToCache = false)
         discardViewerCache()
-        cachedActionsPage = null
+        discardActionsCache()
         stableRoot.removeCallbacks(settingsWarmup)
         intent = newIntent
         if (newIntent.action == Intent.ACTION_VIEW && newIntent.data != null) {
@@ -515,6 +599,14 @@ class MainActivity : Activity() {
         super.onResume()
         activityResumed = true
         viewer?.setPlaybackActive(true)
+        if (page == Page.VIEWER && !isExternal && mangaViewer == null &&
+            viewer?.hasImage() == false && viewerIndex in viewerPics.indices
+        ) {
+            val activePath = viewerPics[viewerIndex].path
+            if (activePath !in parallelDecodes && activePath !in awaitingViewerPreviews) {
+                loadViewerImage(viewer!!, viewerIndex, rotation)
+            }
+        }
         prefetchViewerNeighbors()
         syncCrownTarget()
         if (permissionSettingsRequested) {
@@ -779,10 +871,13 @@ class MainActivity : Activity() {
         Page.ACTIONS -> {
             val cached = cachedActionsPage
             if (cached != null) {
-                cachedActionsPage = null
+                flushPendingActionsPopulate()
+                cachedActionsTitleView?.text = currentPhotoTitle()
+                val types = photoActionTypes()
+                if (cachedActionsSignature != types) cachedActionsScaffold?.body?.let { populateActionsBody(it, types) }
                 cached to true
             } else {
-                buildActionsPage(activate = false) to false
+                actionsPage(activate = false, deferButtonsIfCold = false) to true
             }
         }
         else -> null
@@ -831,33 +926,31 @@ class MainActivity : Activity() {
         prefetchViewerNeighbors()
     }
 
-    private fun scheduleEdgeDrag(top: View, underlay: View?, dx: Float) {
-        pendingEdgeTop = top
-        pendingEdgeUnderlay = underlay
-        pendingEdgeOffset = dx
-        if (!edgeDragScheduled) {
-            edgeDragScheduled = true
-            stableRoot.postOnAnimation(edgeDragFrame)
-        }
+    private fun forwardTargetPage(): Page? = when (page) {
+        Page.ALBUMS -> Page.SETTINGS
+        Page.VIEWER -> Page.ACTIONS
+        else -> null
     }
 
-    private fun applyPendingEdgeDrag() {
-        edgeDragScheduled = false
-        val top = pendingEdgeTop ?: return
-        val underlay = pendingEdgeUnderlay
-        val dx = pendingEdgeOffset
-        pendingEdgeTop = null
-        pendingEdgeUnderlay = null
-        if (top.parent === stableRoot) top.translationX = dx
+    private fun obtainForwardPreviewView(target: Page): Pair<View, Boolean>? = when (target) {
+        Page.SETTINGS -> settingsPage(activate = false) to true
+        Page.ACTIONS -> actionsPage(activate = false, deferButtonsIfCold = true) to true
+        else -> null
+    }
+
+    private fun scheduleEdgeDrag(top: View, underlay: View?, dx: Float) {
+        edgeTopDragFrame.schedule(top, dx)
         if (underlay != null && underlay.parent === stableRoot) {
             val width = stableRoot.width.coerceAtLeast(1).toFloat()
-            underlay.translationX = -width + dx
+            edgePreviewDragFrame.schedule(underlay, if (edgeUnderlayForward) width + dx else -width + dx)
+        } else {
+            edgePreviewDragFrame.cancel()
         }
     }
 
     private fun flushEdgeDrag() {
-        stableRoot.removeCallbacks(edgeDragFrame)
-        applyPendingEdgeDrag()
+        edgeTopDragFrame.flush()
+        edgePreviewDragFrame.flush()
     }
 
     private fun cancelEdgeSettle() {
@@ -867,10 +960,8 @@ class MainActivity : Activity() {
 
     private fun cancelEdgeDragFrame() {
         cancelEdgeSettle()
-        stableRoot.removeCallbacks(edgeDragFrame)
-        edgeDragScheduled = false
-        pendingEdgeTop = null
-        pendingEdgeUnderlay = null
+        edgeTopDragFrame.cancel()
+        edgePreviewDragFrame.cancel()
     }
 
     private fun clearEdgeUnderlay(returnToCache: Boolean) {
@@ -880,6 +971,7 @@ class MainActivity : Activity() {
         edgeUnderlayView = null
         edgeUnderlayPage = null
         edgeUnderlayFromCache = false
+        edgeUnderlayForward = false
         if (underlay == null) return
         MiniTransitions.cancelAndReset(underlay)
         if (underlay.parent === stableRoot) stableRoot.removeView(underlay)
@@ -897,26 +989,53 @@ class MainActivity : Activity() {
         if (horizontalDragView == null) {
             horizontalDragView = top
             horizontalGestureActive = top != null
-            if (top != null && dx > 0f && edgeUnderlayView == null) {
-                val target = backTargetPage()
-                if (target != null) {
+        }
+        val activeTop = horizontalDragView
+        if (activeTop != null && edgeUnderlayView != null &&
+            ((dx > 0f && edgeUnderlayForward) || (dx < 0f && !edgeUnderlayForward))
+        ) {
+            clearEdgeUnderlay(returnToCache = true)
+        }
+        if (activeTop != null && edgeUnderlayView == null) {
+            val width = stableRoot.width.coerceAtLeast(1).toFloat()
+            if (dx > 0f) {
+                backTargetPage()?.let { target ->
                     obtainBackPreviewView(target)?.let { (underlay, fromCache) ->
-                        MiniTransitions.cancelAndReset(underlay)
-                        (underlay.parent as? ViewGroup)?.removeView(underlay)
-                        stableRoot.addView(underlay, 0, FrameLayout.LayoutParams(-1, -1))
-                        val width = stableRoot.width.coerceAtLeast(1).toFloat()
-                        underlay.translationX = -width + dx
-                        edgeUnderlayView = underlay
-                        edgeUnderlayPage = target
-                        edgeUnderlayFromCache = fromCache
+                        if (underlay !== activeTop) {
+                            MiniTransitions.cancelAndReset(underlay)
+                            (underlay.parent as? ViewGroup)?.removeView(underlay)
+                            stableRoot.addView(underlay, 0, FrameLayout.LayoutParams(-1, -1))
+                            underlay.translationX = -width + dx
+                            edgeUnderlayView = underlay
+                            edgeUnderlayPage = target
+                            edgeUnderlayFromCache = fromCache
+                            edgeUnderlayForward = false
+                        }
+                    }
+                }
+            } else if (dx < 0f) {
+                forwardTargetPage()?.let { target ->
+                    obtainForwardPreviewView(target)?.let { (underlay, fromCache) ->
+                        if (underlay !== activeTop) {
+                            MiniTransitions.cancelAndReset(underlay)
+                            (underlay.parent as? ViewGroup)?.removeView(underlay)
+                            stableRoot.addView(underlay, FrameLayout.LayoutParams(-1, -1))
+                            underlay.translationX = width + dx
+                            edgeUnderlayView = underlay
+                            edgeUnderlayPage = target
+                            edgeUnderlayFromCache = fromCache
+                            edgeUnderlayForward = true
+                        }
                     }
                 }
             }
         }
-        val activeTop = horizontalDragView
-        if (horizontalGestureActive && activeTop != null && activeTop.parent === stableRoot &&
+        val topIsExpected = if (edgeUnderlayForward && edgeUnderlayView != null) {
+            stableRoot.getChildAt(stableRoot.childCount - 1) === edgeUnderlayView
+        } else {
             stableRoot.getChildAt(stableRoot.childCount - 1) === activeTop
-        ) {
+        }
+        if (horizontalGestureActive && activeTop != null && activeTop.parent === stableRoot && topIsExpected) {
             scheduleEdgeDrag(activeTop, edgeUnderlayView, dx)
         }
     }
@@ -924,13 +1043,18 @@ class MainActivity : Activity() {
     private fun handleEdgeRelease(dx: Float, velocityX: Float, left: Boolean, cancelled: Boolean) {
         val top = horizontalDragView
         val underlay = edgeUnderlayView
+        val forward = edgeUnderlayForward
         horizontalGestureActive = false
         horizontalDragView = null
         flushEdgeDrag()
-        if (top != null && top.parent === stableRoot && stableRoot.getChildAt(stableRoot.childCount - 1) === top) {
-            if (!cancelled && onEdgeSwipe(dx, velocityX, left)) return
+        val topIsExpected = top != null && top.parent === stableRoot && (
+            if (forward && underlay != null) stableRoot.getChildAt(stableRoot.childCount - 1) === underlay
+            else stableRoot.getChildAt(stableRoot.childCount - 1) === top
+        )
+        if (topIsExpected) {
+            if (!cancelled && onEdgeSwipe(dx, velocityX, left, top!!)) return
             val width = stableRoot.width.coerceAtLeast(1).toFloat()
-            val startTop = top.translationX
+            val startTop = top!!.translationX
             val duration = MiniTransitions.settleDuration(
                 remaining = startTop,
                 span = width,
@@ -952,7 +1076,7 @@ class MainActivity : Activity() {
                     val value = anim.animatedValue as Float
                     if (top.parent === stableRoot) top.translationX = value
                     if (underlay != null && underlay.parent === stableRoot) {
-                        underlay.translationX = -width + value
+                        underlay.translationX = if (forward) width + value else -width + value
                     }
                 }
                 addListener(object : android.animation.AnimatorListenerAdapter() {
@@ -974,7 +1098,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun onEdgeSwipe(dx: Float, velocityX: Float, fromLeft: Boolean): Boolean {
+    private fun onEdgeSwipe(dx: Float, velocityX: Float, fromLeft: Boolean, activeTop: View): Boolean {
         if (animating) return true
         val width = stableRoot.width.coerceAtLeast(1).toFloat()
         val distanceThreshold = (width * 0.25f)
@@ -1005,12 +1129,27 @@ class MainActivity : Activity() {
             return true
         }
 
-        clearEdgeUnderlay(returnToCache = true)
+        val expectedTarget = forwardTargetPage()
+        val reusedForward = if (edgeUnderlayForward && edgeUnderlayView != null && edgeUnderlayPage == expectedTarget) {
+            val view = edgeUnderlayView!!
+            edgeUnderlayView = null
+            edgeUnderlayPage = null
+            edgeUnderlayFromCache = false
+            edgeUnderlayForward = false
+            view
+        } else {
+            clearEdgeUnderlay(returnToCache = true)
+            null
+        }
         animating = true
         when (page) {
-            Page.ALBUMS -> animateSlideToSettings()
-            Page.VIEWER -> animateSlideToActions()
-            else -> { animating = false; return false }
+            Page.ALBUMS -> animateSlideToSettings(outgoingView = activeTop, preattachedView = reusedForward)
+            Page.VIEWER -> animateSlideToActions(outgoingView = activeTop, preattachedView = reusedForward)
+            else -> {
+                animating = false
+                if (reusedForward != null) restoreCacheView(expectedTarget!!, reusedForward)
+                return false
+            }
         }
         return true
     }
@@ -1084,10 +1223,7 @@ class MainActivity : Activity() {
         val target = viewerIndex + step
         if (step != 0 && target in viewerPics.indices && pendingViewerIndex == null) {
             crownPages.reset()
-            loadViewerImage(photo, target, 0f)
-            if (pendingViewerIndex != null && (dragNeighbor != null || abs(photo.translationY) > 0.5f)) {
-                bounceViewerDrag(photo)
-            }
+            loadViewerImage(photo, target, 0f, fromCrown = false)
         } else if (dragNeighbor != null || abs(photo.translationY) > 0.5f) {
             bounceViewerDrag(photo)
         }
@@ -1168,7 +1304,7 @@ class MainActivity : Activity() {
 
     private fun leaveViewer() {
         discardViewerCache()
-        cachedActionsPage = null
+        discardActionsCache()
         if (isExternal) finish()
         else if (previousPage == Page.ALBUMS) restoreAlbumsPage()
         else replaceContent(settingsPage())
@@ -1179,7 +1315,7 @@ class MainActivity : Activity() {
         cachedAlbumsPage = null
         albumsSelectionDirty = false
         discardViewerCache()
-        cachedActionsPage = null
+        discardActionsCache()
         page = Page.ALBUMS
         mangaViewer = null
         viewerUri = null
@@ -1193,7 +1329,7 @@ class MainActivity : Activity() {
         albumActionFolder = null
         pendingFileOp = null
         discardViewerCache()
-        cachedActionsPage = null
+        discardActionsCache()
         mangaViewer = null
         viewerUri = null
         viewerSupportsDetail = false
@@ -1206,8 +1342,10 @@ class MainActivity : Activity() {
     }
 
     private fun returnToViewer(invalidateCache: Boolean) {
-        cachedActionsPage = null
-        if (invalidateCache) discardViewerCache()
+        if (invalidateCache) {
+            discardActionsCache()
+            discardViewerCache()
+        }
         if (page == Page.VIEWER || stableRoot.childCount == 0) {
             replaceContent(buildViewerPage())
             return
@@ -1304,23 +1442,34 @@ class MainActivity : Activity() {
     //  ANIMATED TRANSITIONS
     // ══════════════════════════════════════════════════════════════════
 
-    private fun animateSlideToSettings() {
-        cachedAlbumsPage = stableRoot.getChildAt(stableRoot.childCount - 1)
+    private fun animateSlideToSettings() = animateSlideToSettings(outgoingView = null, preattachedView = null)
+
+    private fun animateSlideToSettings(outgoingView: View?, preattachedView: View?) {
+        val outgoing = outgoingView ?: stableRoot.getChildAt(stableRoot.childCount - 1)
+        cachedAlbumsPage = outgoing
         page = Page.SETTINGS
         applySystemBars(false)
-        val newView = settingsPage()
-        animateSlideInFromX(newView)
+        val newView = preattachedView ?: settingsPage()
+        cachedSettingsPage = newView
+        animateSlideInFromX(newView, oldOverride = outgoing)
     }
 
-    private fun animateSlideToActions() {
+    private fun animateSlideToActions() = animateSlideToActions(outgoingView = null, preattachedView = null)
+
+    private fun animateSlideToActions(outgoingView: View?, preattachedView: View?) {
+        val outgoing = outgoingView ?: stableRoot.getChildAt(stableRoot.childCount - 1)
         if (page == Page.VIEWER) {
             viewer?.preserveStateOnDetach = true
             mangaViewer?.preserveStateOnDetach = true
-            cachedViewerPage = stableRoot.getChildAt(stableRoot.childCount - 1)
+            cachedViewerPage = outgoing
         }
+        val newView = preattachedView ?: actionsPage(activate = false, deferButtonsIfCold = false)
+        flushPendingActionsPopulate()
+        cachedActionsTitleView?.text = currentPhotoTitle()
+        val types = photoActionTypes()
+        if (cachedActionsSignature != types) cachedActionsScaffold?.body?.let { populateActionsBody(it, types) }
         page = Page.ACTIONS
-        val newView = buildActionsPage()
-        animateSlideInFromX(newView) {
+        animateSlideInFromX(newView, oldOverride = outgoing) {
             if (page == Page.ACTIONS) applySystemBars(false)
         }
     }
@@ -1334,8 +1483,8 @@ class MainActivity : Activity() {
         animateSlideInFromX(newView)
     }
 
-    private fun animateSlideInFromX(newView: View, onEnd: (() -> Unit)? = null) {
-        val old = stableRoot.getChildAt(stableRoot.childCount - 1)
+    private fun animateSlideInFromX(newView: View, oldOverride: View? = null, onEnd: (() -> Unit)? = null) {
+        val old = oldOverride ?: stableRoot.getChildAt(stableRoot.childCount - 1)
         if (old == null) {
             replaceContent(newView)
             onEnd?.invoke()
@@ -1360,10 +1509,10 @@ class MainActivity : Activity() {
         val fromPage = page
         if (fromPage == Page.PICK_ALBUM && target != Page.PICK_ALBUM) pendingFileOp = null
         if (fromPage == Page.ALBUM_ACTIONS && target != Page.ALBUM_ACTIONS) albumActionFolder = null
-        if (fromPage == Page.ACTIONS && target != Page.PICK_ALBUM) cachedActionsPage = null
+        if (fromPage == Page.ACTIONS && target != Page.PICK_ALBUM && target != Page.VIEWER) discardActionsCache()
         if (fromPage == Page.VIEWER && target != Page.ACTIONS) {
             discardViewerCache()
-            cachedActionsPage = null
+            discardActionsCache()
             mangaViewer = null
             viewerUri = null
             viewerSupportsDetail = false
@@ -1375,6 +1524,7 @@ class MainActivity : Activity() {
             edgeUnderlayView = null
             edgeUnderlayPage = null
             edgeUnderlayFromCache = false
+            edgeUnderlayForward = false
             if (target == Page.SETTINGS) cachedSettingsPage = view
             if (target == Page.ALBUMS) cachedAlbumsPage = null
             view
@@ -1393,7 +1543,12 @@ class MainActivity : Activity() {
                         null
                     }
                 }
-                Page.ACTIONS -> cachedActionsPage.also { cachedActionsPage = null }
+                Page.ACTIONS -> cachedActionsPage?.also {
+                    flushPendingActionsPopulate()
+                    cachedActionsTitleView?.text = currentPhotoTitle()
+                    val types = photoActionTypes()
+                    if (cachedActionsSignature != types) cachedActionsScaffold?.body?.let { populateActionsBody(it, types) }
+                }
                 else -> null
             }?.also(MiniTransitions::cancelAndReset)
         }
@@ -1481,7 +1636,7 @@ class MainActivity : Activity() {
 
     private fun drainViewerSteps() {
         if (page != Page.VIEWER || photoTouchActive || pendingViewerIndex != null || viewerSlide != null) return
-        val photo = viewer?.takeIf { it.hasImage() } ?: return
+        val photo = viewer ?: return
         val step = queuedViewerSteps.compareTo(0)
         if (step == 0) return
         val target = viewerIndex + step
@@ -1598,21 +1753,28 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun cancelViewerLoads(abortInFlight: Boolean = false) {
-        imageLoadGeneration++
-        activeForegroundDecode?.callback = null
-        if (abortInFlight) {
-            activeForegroundDecode?.future?.cancel(true)
-            activeForegroundDecode = null
-            imageIo.purge()
-        }
-        pendingViewerIndex = null
-        crownLoad = false
-        awaitingViewerPreview = null
+    private fun cancelDetailRequests() {
         detailRequestGeneration++
         detailRequestFuture?.cancel(true)
         detailRequestFuture = null
         detailRequestHandler.removeCallbacksAndMessages(null)
+    }
+
+    private fun cancelViewerLoads(abortInFlight: Boolean = false) {
+        imageLoadGeneration++
+        pendingViewerIndex = null
+        crownLoad = false
+        if (abortInFlight) {
+            awaitingViewerPreviews.clear()
+            parallelDecodes.values.forEach { work ->
+                work.callback = null
+                work.targetPhoto = null
+                work.future?.cancel(true)
+            }
+            parallelDecodes.clear()
+            imageIo.purge()
+        }
+        cancelDetailRequests()
     }
 
     private data class ViewerPreviewKey(
@@ -1638,6 +1800,8 @@ class MainActivity : Activity() {
         val height: Int,
         val picModified: Long,
         val picSize: Long,
+        var targetIndex: Int = -1,
+        var targetPhoto: java.lang.ref.WeakReference<PhotoView>? = null,
         var future: java.util.concurrent.Future<*>? = null,
         var callback: ((ImageMetadata, Drawable?, String, ViewerPreviewKey?, Boolean) -> Unit)? = null,
         var uiCompleted: Boolean = false,
@@ -1649,7 +1813,8 @@ class MainActivity : Activity() {
 
     private val viewerPreviewCache = mutableMapOf<String, ViewerPreview>()
     private val viewerPrefetchWork = mutableMapOf<String, PrefetchWork>()
-    private var awaitingViewerPreview: Pair<String, (ViewerPreview?) -> Unit>? = null
+    private val parallelDecodes = mutableMapOf<String, ForegroundDecodeWork>()
+    private val awaitingViewerPreviews = mutableMapOf<String, (ViewerPreview?) -> Unit>()
     private val viewerPrefetchIo = java.util.concurrent.ThreadPoolExecutor(
         2, 2, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
         java.util.concurrent.LinkedBlockingQueue<Runnable>()
@@ -1776,7 +1941,7 @@ class MainActivity : Activity() {
         val tasks = viewerPrefetchWork.iterator()
         while (tasks.hasNext()) {
             val (path, work) = tasks.next()
-            if (path !in paths || work.width != width || work.height != height) {
+            if ((path !in paths && path !in awaitingViewerPreviews) || work.width != width || work.height != height) {
                 tasks.remove()
                 work.future?.cancel(true)
             }
@@ -1796,10 +1961,9 @@ class MainActivity : Activity() {
                     }
                     viewerPrefetchWork.remove(path)
                     if (preview != null) viewerPreviewCache[path] = preview
-                    val waiting = awaitingViewerPreview
-                    if (waiting?.first == path) {
-                        awaitingViewerPreview = null
-                        waiting.second(takeViewerPreview(pic, width, height))
+                    val waiting = awaitingViewerPreviews.remove(path)
+                    if (waiting != null) {
+                        waiting(takeViewerPreview(pic, width, height))
                     } else {
                         draggingPhoto?.let(::displayPhotoDrag)
                     }
@@ -1855,114 +2019,83 @@ class MainActivity : Activity() {
     }
 
     private fun loadViewerImage(photo: PhotoView, target: Int, rotationForLoad: Float, fromCrown: Boolean = false) {
-        cancelViewerLoads(abortInFlight = false)
         val pic = viewerPics.getOrNull(target) ?: return
         val path = pic.path
         val host = viewerHost ?: return
-        pendingViewerIndex = target
-        crownLoad = fromCrown
-        val generation = imageLoadGeneration
         val uri = if (path.startsWith("content:") || path.startsWith("file:")) Uri.parse(path)
             else Uri.fromFile(File(path))
         val width = host.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1)
         val height = host.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1)
-        fun commit(
+        val initialDisplayName = if (uri.scheme == "content") path else File(uri.path ?: path).name
+
+        fun cacheDecodedForCurrent(
+            bitmapDrawable: BitmapDrawable,
+            key: ViewerPreviewKey?,
             metadata: ImageMetadata,
-            drawable: Drawable?,
-            displayName: String,
-            promoted: ViewerPreview? = null,
-            previewKey: ViewerPreviewKey? = null,
-            previewCanPromote: Boolean = false,
+            canPromote: Boolean,
+            wasDrawn: Boolean,
         ) {
-            if (generation != imageLoadGeneration || photo !== viewer || viewerHost !== host || page != Page.VIEWER ||
-                viewerPics.getOrNull(target)?.path != path || isFinishing || isDestroyed) {
-                if (promoted != null) dropViewerPreview(promoted) else releasePreview(drawable)
-                return
-            }
-            pendingViewerIndex = null
-            crownLoad = false
-            if (drawable == null) {
-                queuedViewerSteps = 0
-                crownPages.reset()
-                bounceViewerDrag(photo)
-                photo.requestDetailUpdate()
-                toast(getString(R.string.image_load_failed))
-                return
-            }
-            val oldIndex = viewerIndex
-            val outgoingPreview = currentPhotoPreview
-            val oldPhoto = photo.takeIf { it.hasImage() && target != oldIndex }
-            val direction = target.compareTo(oldIndex)
-            cacheOutgoingViewerPreview(oldPhoto, oldIndex, target, outgoingPreview, width, height)
-            val preparedView = dragNeighbor?.takeIf { it.index == target }?.view
-            if (preparedView != null) dragNeighbor = null else discardDragNeighbor(keep = true)
-            val incoming = preparedView ?: if (oldPhoto == null) photo else newViewerPhoto().also {
-                attachViewerPhoto(host, it)
-            }
-            viewer = incoming
-            viewerIndex = target
-            rotation = rotationForLoad
-            val activeKey = promoted?.key ?: previewKey
-            val activeCanPromote = promoted?.canPromote ?: previewCanPromote
-            currentPhotoPreview = if (rotationForLoad == 0f && drawable is BitmapDrawable &&
-                !drawable.bitmap.isRecycled && !isHardwareBitmap(drawable.bitmap) &&
-                activeKey != null && drawable.bitmap.allocationByteCount.toLong() in 1..neighborPreviewBytes(width, height)
+            val bitmap = bitmapDrawable.bitmap
+            if (key == null || bitmap.isRecycled || isHardwareBitmap(bitmap) ||
+                !isAdjacentViewerPath(path) || path in viewerPreviewCache ||
+                dragNeighbor?.preview?.key?.path == path ||
+                bitmap.allocationByteCount.toLong() !in 1..neighborPreviewBytes(width, height)
             ) {
-                ActivePhotoPreview(incoming, activeKey, metadata, drawable, activeCanPromote)
-            } else null
-            if (direction != 0) lastPageDirection = direction
-            bindViewerImage(incoming, uri, metadata, drawable, rotationForLoad)
-            incoming.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-            incoming.contentDescription = displayName
-            prefetchViewerNeighbors()
-            if (oldPhoto != null) {
-                incoming.animate().cancel()
-                incoming.alpha = 1f
-                animateViewerTransition(oldPhoto, incoming, direction)
-            } else {
-                incoming.animate().cancel()
-                if (promoted == null && MiniTransitions.isEnabled(this) && tokens.motion.stateFadeMs > 0) {
-                    incoming.alpha = 0f
-                    incoming.animate()
-                        .alpha(1f)
-                        .setDuration(tokens.motion.stateFadeMs.toLong())
-                        .setInterpolator(MiniTransitions.interpolator(tokens.motion.standardEasing))
-                        .start()
-                } else {
-                    incoming.alpha = 1f
-                }
-                drainViewerSteps()
+                if (!wasDrawn) releasePreview(bitmapDrawable)
+                return
             }
+            viewerPrefetchWork.remove(path)?.future?.cancel(true)
+            viewerPreviewCache[path] = ViewerPreview(
+                key = key,
+                metadata = metadata,
+                drawable = if (wasDrawn) BitmapDrawable(resources, bitmap) else bitmapDrawable,
+                canPromote = canPromote,
+                wasDrawn = wasDrawn,
+            )
+            draggingPhoto?.let(::displayPhotoDrag)
         }
-        fun decodeForeground() {
-            val callback: (ImageMetadata, Drawable?, String, ViewerPreviewKey?, Boolean) -> Unit =
-                { metadata, drawable, displayName, key, canPromote ->
-                    commit(metadata, drawable, displayName, previewKey = key, previewCanPromote = canPromote)
-                }
-            val existing = activeForegroundDecode
+
+        fun submitParallelDecode(
+            targetPhotoRef: java.lang.ref.WeakReference<PhotoView>?,
+            callback: (ImageMetadata, Drawable?, String, ViewerPreviewKey?, Boolean) -> Unit,
+        ) {
+            val existing = parallelDecodes[path]
             if (existing != null && !existing.uiCompleted &&
-                existing.path == path && existing.width == width && existing.height == height &&
+                existing.width == width && existing.height == height &&
                 existing.picModified == pic.modified && existing.picSize == pic.size
             ) {
+                existing.targetIndex = target
+                existing.targetPhoto = targetPhotoRef
                 existing.callback = callback
                 return
             }
             if (existing != null) {
                 existing.callback = null
+                existing.targetPhoto = null
                 existing.future?.cancel(true)
-                activeForegroundDecode = null
+                parallelDecodes.remove(path)
                 imageIo.purge()
             }
             val budget = neighborPreviewBytes(width, height)
-            val work = ForegroundDecodeWork(path, width, height, pic.modified, pic.size, callback = callback)
-            activeForegroundDecode = work
+            val work = ForegroundDecodeWork(
+                path = path,
+                width = width,
+                height = height,
+                picModified = pic.modified,
+                picSize = pic.size,
+                targetIndex = target,
+                targetPhoto = targetPhotoRef,
+                callback = callback,
+            )
+            parallelDecodes[path] = work
             work.future = imageIo.submit {
                 if (!mediaOps.isAllowedFileUri(uri)) {
                     runOnUiThread {
                         work.uiCompleted = true
-                        if (activeForegroundDecode === work) activeForegroundDecode = null
+                        if (parallelDecodes[path] === work) parallelDecodes.remove(path)
                         val cb = work.callback
                         work.callback = null
+                        work.targetPhoto = null
                         cb?.invoke(ImageMetadata(1, 1), null, getString(R.string.image_load_failed), null, false)
                     }
                     return@submit
@@ -1992,30 +2125,233 @@ class MainActivity : Activity() {
                 } else false
                 runOnUiThread {
                     work.uiCompleted = true
-                    if (activeForegroundDecode === work) activeForegroundDecode = null
+                    if (parallelDecodes[path] === work) parallelDecodes.remove(path)
                     val cb = work.callback
                     work.callback = null
+                    work.targetPhoto = null
                     if (cb != null) cb(metadata, drawable, displayName, previewKey, previewCanPromote)
                     else stashOrReleaseOrphan(work, metadata, drawable, previewKey, previewCanPromote)
                 }
             }
         }
+
         val prepared = dragNeighbor?.takeIf { it.index == target }?.preview
         val preview = prepared ?: takeViewerPreview(pic, width, height)
         if (preview?.canPromote == true) {
-            commit(preview.metadata, preview.drawable, File(path).name, preview)
-        } else {
-            if (prepared == null && preview != null) dropViewerPreview(preview)
-            val work = viewerPrefetchWork[path]
-            if (work != null && work.width == width && work.height == height) {
-                awaitingViewerPreview = path to { ready ->
-                    if (ready?.canPromote == true) commit(ready.metadata, ready.drawable, File(path).name, ready)
-                    else {
-                        ready?.let(::dropViewerPreview)
-                        decodeForeground()
+            imageLoadGeneration++
+            pendingViewerIndex = null
+            crownLoad = false
+            cancelDetailRequests()
+            val oldIndex = viewerIndex
+            val outgoingPreview = currentPhotoPreview
+            val oldPhoto = photo.takeIf { target != oldIndex }
+            val direction = target.compareTo(oldIndex)
+            cacheOutgoingViewerPreview(oldPhoto, oldIndex, target, outgoingPreview, width, height)
+            val preparedView = dragNeighbor?.takeIf { it.index == target }?.view
+            if (preparedView != null) dragNeighbor = null else discardDragNeighbor(keep = true)
+            val incoming = preparedView ?: if (oldPhoto == null) photo else newViewerPhoto().also {
+                attachViewerPhoto(host, it)
+            }
+            viewer = incoming
+            viewerIndex = target
+            rotation = rotationForLoad
+            currentPhotoPreview = if (rotationForLoad == 0f &&
+                !preview.drawable.bitmap.isRecycled && !isHardwareBitmap(preview.drawable.bitmap) &&
+                preview.drawable.bitmap.allocationByteCount.toLong() in 1..neighborPreviewBytes(width, height)
+            ) {
+                ActivePhotoPreview(incoming, preview.key, preview.metadata, preview.drawable, preview.canPromote)
+            } else null
+            if (direction != 0) lastPageDirection = direction
+            bindViewerImage(incoming, uri, preview.metadata, preview.drawable, rotationForLoad)
+            incoming.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            incoming.contentDescription = File(path).name
+            prefetchViewerNeighbors()
+            incoming.animate().cancel()
+            incoming.alpha = 1f
+            if (oldPhoto != null) {
+                animateViewerTransition(oldPhoto, incoming, direction)
+            } else {
+                drainViewerSteps()
+            }
+            return
+        }
+
+        // Switching pages (by touch or crown) always commits immediately to a placeholder ("棍母") and fills on decode completion.
+        if (target != viewerIndex && host.width > 0 && host.height > 0 && !isExternal) {
+            imageLoadGeneration++
+            pendingViewerIndex = null
+            crownLoad = false
+            cancelDetailRequests()
+            val oldIndex = viewerIndex
+            val outgoingPreview = currentPhotoPreview
+            val oldPhoto = photo
+            val direction = target.compareTo(oldIndex)
+            cacheOutgoingViewerPreview(oldPhoto, oldIndex, target, outgoingPreview, width, height)
+            val preparedView = dragNeighbor?.takeIf { it.index == target }?.view
+            if (preparedView != null) {
+                dragNeighbor = null
+            } else {
+                discardDragNeighbor(keep = true)
+                if (preview != null) dropViewerPreview(preview)
+            }
+            val placeholder = preparedView ?: newViewerPhoto().also { attachViewerPhoto(host, it) }
+            viewer = placeholder
+            viewerIndex = target
+            rotation = rotationForLoad
+            currentPhotoPreview = null
+            viewerUri = uri
+            viewerSupportsDetail = false
+            if (direction != 0) lastPageDirection = direction
+            placeholder.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            placeholder.contentDescription = initialDisplayName
+            placeholder.setPlaybackActive(activityResumed)
+            bindViewerInteractions(placeholder)
+            updateViewerCounter()
+            placeholder.animate().cancel()
+            placeholder.alpha = 1f
+            animateViewerTransition(oldPhoto, placeholder, direction)
+
+            val targetRef = java.lang.ref.WeakReference(placeholder)
+            val deliver: (ImageMetadata, Drawable?, String, ViewerPreview?, ViewerPreviewKey?, Boolean) -> Unit =
+                { metadata, drawable, displayName, promoted, previewKey, previewCanPromote ->
+                    if (page != Page.VIEWER || viewerHost !== host || isFinishing || isDestroyed ||
+                        viewerPics.getOrNull(target)?.path != path
+                    ) {
+                        if (promoted != null) dropViewerPreview(promoted) else releasePreview(drawable)
+                    } else {
+                        val targetPhoto = targetRef.get()
+                        val activeKey = promoted?.key ?: previewKey
+                        val activeCanPromote = promoted?.canPromote ?: previewCanPromote
+                        if (targetPhoto === viewer && viewerIndex == target) {
+                            if (drawable == null) {
+                                toast(getString(R.string.image_load_failed))
+                            } else {
+                                currentPhotoPreview = if (rotation == 0f && drawable is BitmapDrawable &&
+                                    !drawable.bitmap.isRecycled && !isHardwareBitmap(drawable.bitmap) &&
+                                    activeKey != null && drawable.bitmap.allocationByteCount.toLong() in 1..neighborPreviewBytes(width, height)
+                                ) {
+                                    ActivePhotoPreview(targetPhoto, activeKey, metadata, drawable, activeCanPromote)
+                                } else null
+                                bindViewerImage(targetPhoto, uri, metadata, drawable, rotation)
+                                targetPhoto.contentDescription = displayName
+                                targetPhoto.animate().cancel()
+                                targetPhoto.alpha = 1f
+                                prefetchViewerNeighbors()
+                                drainViewerSteps()
+                            }
+                        } else if (targetPhoto != null && targetPhoto.parent === host && drawable != null) {
+                            // Still sliding off screen: render into the leaving view immediately without touching active state.
+                            targetPhoto.setPlaybackActive(false)
+                            targetPhoto.setImageSource(metadata.width, metadata.height, metadata.orientation, false)
+                            targetPhoto.setDrawable(drawable)
+                            targetPhoto.setPhotoRotation(0f)
+                            targetPhoto.alpha = 1f
+                            if (drawable is BitmapDrawable) {
+                                cacheDecodedForCurrent(drawable, activeKey, metadata, activeCanPromote, wasDrawn = true)
+                            }
+                        } else if (promoted != null) {
+                            dropViewerPreview(promoted)
+                        } else if (drawable is BitmapDrawable) {
+                            cacheDecodedForCurrent(drawable, activeKey, metadata, activeCanPromote, wasDrawn = false)
+                        } else {
+                            releasePreview(drawable)
+                        }
                     }
                 }
-            } else decodeForeground()
+            val work = viewerPrefetchWork[path]
+            if (work != null && work.width == width && work.height == height) {
+                awaitingViewerPreviews[path] = { ready ->
+                    if (ready?.canPromote == true) {
+                        deliver(ready.metadata, ready.drawable, File(path).name, ready, ready.key, true)
+                    } else {
+                        ready?.let(::dropViewerPreview)
+                        submitParallelDecode(targetRef) { metadata, drawable, displayName, key, canPromote ->
+                            deliver(metadata, drawable, displayName, null, key, canPromote)
+                        }
+                    }
+                }
+            } else {
+                submitParallelDecode(targetRef) { metadata, drawable, displayName, key, canPromote ->
+                    deliver(metadata, drawable, displayName, null, key, canPromote)
+                }
+            }
+            return
+        }
+
+        // Initial cold open (target == viewerIndex, external URI, or before first host layout).
+        if (prepared == null && preview != null) dropViewerPreview(preview)
+        cancelViewerLoads(abortInFlight = false)
+        pendingViewerIndex = target
+        crownLoad = fromCrown
+        val generation = imageLoadGeneration
+        fun commitCold(
+            metadata: ImageMetadata,
+            drawable: Drawable?,
+            displayName: String,
+            promoted: ViewerPreview? = null,
+            previewKey: ViewerPreviewKey? = null,
+            previewCanPromote: Boolean = false,
+        ) {
+            if (generation != imageLoadGeneration || photo !== viewer || viewerHost !== host || page != Page.VIEWER ||
+                viewerPics.getOrNull(target)?.path != path || isFinishing || isDestroyed
+            ) {
+                if (promoted != null) dropViewerPreview(promoted) else releasePreview(drawable)
+                return
+            }
+            pendingViewerIndex = null
+            crownLoad = false
+            if (drawable == null) {
+                queuedViewerSteps = 0
+                crownPages.reset()
+                bounceViewerDrag(photo)
+                photo.requestDetailUpdate()
+                toast(getString(R.string.image_load_failed))
+                return
+            }
+            val activeKey = promoted?.key ?: previewKey
+            val activeCanPromote = promoted?.canPromote ?: previewCanPromote
+            currentPhotoPreview = if (rotationForLoad == 0f && drawable is BitmapDrawable &&
+                !drawable.bitmap.isRecycled && !isHardwareBitmap(drawable.bitmap) &&
+                activeKey != null && drawable.bitmap.allocationByteCount.toLong() in 1..neighborPreviewBytes(width, height)
+            ) {
+                ActivePhotoPreview(photo, activeKey, metadata, drawable, activeCanPromote)
+            } else null
+            viewerIndex = target
+            rotation = rotationForLoad
+            bindViewerImage(photo, uri, metadata, drawable, rotationForLoad)
+            photo.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            photo.contentDescription = displayName
+            prefetchViewerNeighbors()
+            photo.animate().cancel()
+            if (promoted == null && MiniTransitions.isEnabled(this) && tokens.motion.stateFadeMs > 0) {
+                photo.alpha = 0f
+                photo.animate()
+                    .alpha(1f)
+                    .setDuration(tokens.motion.stateFadeMs.toLong())
+                    .setInterpolator(MiniTransitions.interpolator(tokens.motion.standardEasing))
+                    .start()
+            } else {
+                photo.alpha = 1f
+            }
+            drainViewerSteps()
+        }
+        val targetRef = java.lang.ref.WeakReference(photo)
+        val work = viewerPrefetchWork[path]
+        if (work != null && work.width == width && work.height == height) {
+            awaitingViewerPreviews[path] = { ready ->
+                if (ready?.canPromote == true) {
+                    commitCold(ready.metadata, ready.drawable, File(path).name, ready)
+                } else {
+                    ready?.let(::dropViewerPreview)
+                    submitParallelDecode(targetRef) { metadata, drawable, displayName, key, canPromote ->
+                        commitCold(metadata, drawable, displayName, previewKey = key, previewCanPromote = canPromote)
+                    }
+                }
+            }
+        } else {
+            submitParallelDecode(targetRef) { metadata, drawable, displayName, key, canPromote ->
+                commitCold(metadata, drawable, displayName, previewKey = key, previewCanPromote = canPromote)
+            }
         }
     }
 
@@ -2260,28 +2596,32 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun photoActionItems(): List<MiniAction> {
-        val actions = mutableListOf(PhotoAction.COPY, PhotoAction.MOVE)
-        if (mangaViewer == null) actions += PhotoAction.ROTATE
-        if (!isExternal) actions += PhotoAction.SET_COVER
+    private fun photoActionTypes(): List<PhotoAction> = buildList {
+        add(PhotoAction.COPY)
+        add(PhotoAction.MOVE)
+        if (mangaViewer == null) add(PhotoAction.ROTATE)
+        if (!isExternal) add(PhotoAction.SET_COVER)
         viewerPics.getOrNull(viewerIndex)?.let { pic ->
-            if (photoVisibilityTarget(pic, hide = true) != null) actions += PhotoAction.HIDE
-            else if (photoVisibilityTarget(pic, hide = false) != null) actions += PhotoAction.PUBLISH
+            if (photoVisibilityTarget(pic, hide = true) != null) add(PhotoAction.HIDE)
+            else if (photoVisibilityTarget(pic, hide = false) != null) add(PhotoAction.PUBLISH)
         }
-        actions += PhotoAction.DELETE
-        return actions.map { action ->
-            val style = if (action == PhotoAction.DELETE) MiniButtonStyle.DANGER else MiniButtonStyle.SECONDARY
-            MiniAction(getString(action.labelRes), style) { runAction(action) }
-        }
+        add(PhotoAction.DELETE)
     }
 
-    private fun buildActionsPage(activate: Boolean = true): View {
-        if (activate) page = Page.ACTIONS
-        return actionButtonsPage(
-            title = currentPhotoTitle(),
-            actions = photoActionItems(),
-        )
+    private fun populateActionsBody(body: LinearLayout, types: List<PhotoAction>) {
+        body.removeAllViews()
+        types.forEach { action ->
+            val style = if (action == PhotoAction.DELETE) MiniButtonStyle.DANGER else MiniButtonStyle.SECONDARY
+            body.addView(
+                ui.button(getString(action.labelRes), style) { runAction(action) },
+                LinearLayout.LayoutParams(-1, -2),
+            )
+        }
+        cachedActionsSignature = types
     }
+
+    private fun buildActionsPage(activate: Boolean = true): View =
+        actionsPage(activate = activate, deferButtonsIfCold = false)
 
     private fun actionButtonsPage(title: CharSequence, actions: List<MiniAction>): View {
         val scaffold = ui.actionPage(
@@ -2454,7 +2794,6 @@ class MainActivity : Activity() {
     private var viewerTransitionGeneration = 0L
     private var viewerTransitionDirection = 0
     private var imageLoadGeneration = 0L
-    private var activeForegroundDecode: ForegroundDecodeWork? = null
     private var currentPhotoPreview: ActivePhotoPreview? = null
     private var pendingViewerIndex: Int? = null
     private var detailRequestGeneration = 0L
@@ -2648,17 +2987,28 @@ class MainActivity : Activity() {
         val photo = newViewerPhoto()
         host.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (viewerHost === host && (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)) {
-                val waiting = awaitingViewerPreview
-                awaitingViewerPreview = null
+                val waiters = awaitingViewerPreviews.values.toList()
+                awaitingViewerPreviews.clear()
                 cancelViewerTransition()
                 prefetchViewerNeighbors()
-                waiting?.second?.invoke(null)
+                waiters.forEach { it(null) }
             }
         }
         viewer = photo
         host.addView(photo, FrameLayout.LayoutParams(-1, -1))
         loadViewerImage(photo, viewerIndex, rotation)
+        scheduleActionsWarmup()
         return wrapWithViewerOverlay(host)
+    }
+
+    private fun bindViewerInteractions(photo: PhotoView) {
+        photo.onSingleTap = ::toggleViewerOverlay
+        photo.onPageDrag = if (isExternal) null else { offset -> trackPhotoDrag(photo, offset) }
+        photo.onPageRelease = if (isExternal) null else { step -> finishPhotoDrag(photo, step) }
+        photo.onPhotoTouch = if (isExternal) null else { active ->
+            photoTouchActive = active
+            if (!active) drainViewerSteps()
+        }
     }
 
     private fun bindViewerImage(photo: PhotoView, uri: Uri, metadata: ImageMetadata, drawable: Drawable?, rotationForLoad: Float) {
@@ -2669,13 +3019,7 @@ class MainActivity : Activity() {
         photo.setImageSource(metadata.width, metadata.height, metadata.orientation, supportsRegionDetail)
         photo.setDrawable(drawable)
         photo.setPhotoRotation(rotationForLoad)
-        photo.onSingleTap = ::toggleViewerOverlay
-        photo.onPageDrag = if (isExternal) null else { offset -> trackPhotoDrag(photo, offset) }
-        photo.onPageRelease = if (isExternal) null else { step -> finishPhotoDrag(photo, step) }
-        photo.onPhotoTouch = if (isExternal) null else { active ->
-            photoTouchActive = active
-            if (!active) drainViewerSteps()
-        }
+        bindViewerInteractions(photo)
         photo.onViewportChanged = if (supportsRegionDetail) {
             { request -> requestDetailRegion(photo, uri, request) }
         } else null
@@ -2751,12 +3095,13 @@ class MainActivity : Activity() {
         }
         manga.onScrollIdle = ::saveCurrentMangaProgress
         host.addView(manga, FrameLayout.LayoutParams(-1, -1))
+        scheduleActionsWarmup()
         return wrapWithViewerOverlay(host)
     }
 
     private fun showExternal(uri: Uri) {
         discardViewerCache()
-        cachedActionsPage = null
+        discardActionsCache()
         previousPage = Page.ALBUMS
         viewerOverlayVisible = false
         viewerPics = listOf(Pic(uri.toString(), "", 0L, 0L))
@@ -2772,7 +3117,7 @@ class MainActivity : Activity() {
             else if (from == Page.SETTINGS && page == Page.SETTINGS) cachedSettingsPage = current
         }
         discardViewerCache()
-        cachedActionsPage = null
+        discardActionsCache()
         previousPage = from
         viewerOverlayVisible = false
         viewerPics = list
@@ -3175,17 +3520,10 @@ class MainActivity : Activity() {
                 returnFromActions -> returnToViewer(invalidateCache = true)
                 page == Page.VIEWER && selected -> replaceContent(buildViewerPage())
                 page == Page.ACTIONS && selected -> {
-                    val body = actionsBody
+                    val body = cachedActionsScaffold?.body ?: actionsBody
                     if (body != null) {
-                        body.removeAllViews()
-                        photoActionItems().forEach { action ->
-                            body.addView(
-                                ui.button(action.label, action.style, action.useGradient, action.onClick).apply {
-                                    isEnabled = action.enabled
-                                },
-                                LinearLayout.LayoutParams(-1, -2),
-                            )
-                        }
+                        cachedActionsTitleView?.text = currentPhotoTitle()
+                        populateActionsBody(body, photoActionTypes())
                     } else {
                         replaceContent(buildActionsPage())
                     }
@@ -3464,7 +3802,7 @@ class MainActivity : Activity() {
         cachedSettingsPage = null
         cachedAlbumsPage = null
         discardViewerCache()
-        cachedActionsPage = null
+        discardActionsCache()
         selectBody = null
         selectRows.clear()
         selectEmptyView = null
