@@ -2507,6 +2507,39 @@ class MainActivity : Activity() {
         return null
     }
 
+    private val elevatedBarColor get() = if (dark) 0xFF313E50.toInt() else 0xFFDCE4F0.toInt()
+    private val elevatedBarTextColor get() = if (dark) 0xFFFFFFFF.toInt() else 0xFF141C26.toInt()
+
+    private fun applyDialogOptionStyle(button: Button) {
+        val fill = elevatedBarColor
+        val radius = dp(tokens.dimensions.radius).toFloat()
+        val focusStroke = dp(2).coerceAtLeast(1)
+        val focusState = ColorStateList(
+            arrayOf(
+                intArrayOf(android.R.attr.state_focused),
+                intArrayOf(),
+            ),
+            intArrayOf(tokens.colors.focus, Color.TRANSPARENT),
+        )
+        val content = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(fill)
+            setStroke(focusStroke, focusState)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(Color.WHITE)
+        }
+        button.background = RippleDrawable(
+            ColorStateList.valueOf(tokens.colors.neutralRipple),
+            content,
+            mask,
+        )
+        button.setTextColor(elevatedBarTextColor)
+    }
+
     private fun showSortDialog() {
         var currentAlbumSort = albumSortMode
         var currentPhotoSort = photoSortMode
@@ -2529,7 +2562,7 @@ class MainActivity : Activity() {
                 refreshLabels()
                 albumsSelectionDirty = true
                 replaceAlbumsGrid()
-            }
+            }.also(::applyDialogOptionStyle)
             photoButton = ui.button(
                 getString(R.string.sort_photos_label, sortModeLabel(currentPhotoSort, isAlbum = false)),
                 MiniButtonStyle.SECONDARY,
@@ -2539,7 +2572,7 @@ class MainActivity : Activity() {
                 refreshLabels()
                 albumsSelectionDirty = true
                 replaceAlbumsGrid()
-            }
+            }.also(::applyDialogOptionStyle)
             addView(albumButton, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = space })
             addView(photoButton, LinearLayout.LayoutParams(-1, -2))
             addView(TextView(this@MainActivity).apply {
@@ -2595,8 +2628,8 @@ class MainActivity : Activity() {
         inner class Holder(val host: FrameLayout) : RecyclerView.ViewHolder(host) {
             val card = ui.mediaCard().also { mediaCard ->
                 // Apply Option A high-contrast title bar without any card border stroke.
-                val barColor = if (dark) 0xFF313E50.toInt() else 0xFFDCE4F0.toInt()
-                val titleColor = if (dark) 0xFFFFFFFF.toInt() else 0xFF141C26.toInt()
+                val barColor = elevatedBarColor
+                val titleColor = elevatedBarTextColor
                 val radius = dp(tokens.dimensions.mediaRadius).toFloat()
                 mediaCard.background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
