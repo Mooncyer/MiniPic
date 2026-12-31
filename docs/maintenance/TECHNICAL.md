@@ -1,6 +1,6 @@
 # MiniPic 技术说明
 
-> 当前版本为 0.2.0（versionCode 17）。0.0.x 与早期 0.1.x 的测试和签名记录是历史基线。
+> 当前版本为 0.2.1（versionCode 25）。0.0.x 与早期 0.1.x 的测试和签名记录是历史基线。
 > 项目根目录：当前工作区；Android 工程位于 `android/`
 
 ## 技术基线
@@ -31,13 +31,15 @@ android/app/src/main/
 ├── java/mini/pic/
 │   ├── MainActivity.kt         # 页面调度、导航、状态保存、权限、表冠与预取协调
 │   ├── GalleryModel.kt         # Pic、GalleryScanner（深度限制与目录跳过）、排序与数学规则
+│   ├── GallerySort.kt          # 6 态相册/图片排序与置顶状态/路径迁移纯函数
 │   ├── GalleryCache.kt         # album_cache.json 原子写入与读取校验
+│   ├── PhotoMutations.kt       # 原子快照变更与重命名校验纯函数
 │   ├── AlbumFolders.kt         # 相册目录编辑与系统/顶级公共目录保护
-│   ├── PhotoVisibility.kt      # 图片隐藏/公开原子占位重命名
+│   ├── PhotoVisibility.kt      # 图片隐藏/公开与重命名原子占位操作
 │   ├── MediaOperations.kt      # 复制/移动/删除、文件名净化、私有目录拦截与 MediaScanner 同步
 │   ├── ImageDecoding.kt        # 元数据/EXIF/采样/区域/封面/漫画解码与 OOM 处理
 │   ├── PhotoView.kt            # 单图缩放平移与区域高精度叠加
-│   ├── MangaView.kt            # 漫画连续纵向画布（可取消任务、GC 回收窗口、页码恢复）
+│   ├── MangaView.kt            # 漫画连续纵向画布（动态解码窗口、原地增删页、页码恢复）
 │   ├── ZoomGestureHelper.kt    # 单图与漫画共用的双击滑动及双指缩放手势
 │   ├── GestureFrameLayout.kt   # 边缘返回与全屏右滑进入手势容器
 │   ├── PhotoSwipe.kt           # 普通看图纵向越界翻页与速度判定状态机

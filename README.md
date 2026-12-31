@@ -16,7 +16,7 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 | --- | --- |
 | 应用名称 | MiniPic / 图库 |
 | Application ID | `mini.pic` |
-| 版本 | `0.2.0` / `versionCode 17` |
+| 版本 | `0.2.1` / `versionCode 25` |
 | 界面语言 | 跟随 Android 系统语言，支持简体中文和英文，默认资源为英文 |
 | 主要设备 | OPPO Watch OWW211，Android 11，378 × 496 |
 | 最低系统 | Android API 23 |
@@ -26,7 +26,7 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 | 支持 ABI | `armeabi-v7a`、`arm64-v8a`、Universal |
 | 许可证 | [GNU AGPL-3.0](LICENSE) |
 
-0.2.0 升级至 MiniUI 0.2.0-Beta 与 AGP 9.5.3 / Gradle 9.9.4 / compileSdk 36，完成深色模式系统适配、滑动惯性与全路径水平推拉转场、全应用动效一致性统一（含 `MotionSwitchRow` 与 `AlbumItemAnimator`）、主页设置入口、看图顶部浮层、缩放双击复位、`.nomedia` 过滤与漫画断点续读。历史安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
+0.2.1 带来刚性相对静止切图、占位页立即切换与并行解码、设置/操作页实时悬停预览、漫画模式动态解码窗口、删除/移动/隐藏原地保留浏览位置与复制瞬时返回、图片重命名（支持前导 `.` 显隐联动）、无描边高对比相册标题底栏、相册置顶、6 态相册/图片排序以及全应用弹窗右滑返回。历史安装包与更新说明见 [GitHub Releases](https://github.com/Mooncyer/MiniPic/releases)。
 
 ## 功能
 
@@ -34,7 +34,7 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 
 - 扫描设备本地图片并按目录聚合为相册。
 - 支持 JPG、JPEG、PNG、WebP 和 GIF。
-- 支持缓存、隐藏目录、隐藏图片和主页相册筛选。长按相册可重命名、隐藏或公开、重置封面、移出相册或删除。
+- 支持缓存、隐藏目录、隐藏图片、主页相册筛选、相册置顶（后置顶在前，双列行优先）以及按修改时间、名称或大小升/降序排列。长按相册可置顶/取消置顶、重命名、隐藏或公开、重置封面、移出相册或删除。
 - 使用 RecyclerView 和异步封面解码，减少图库页面的首屏负担。
 - 支持通过 Android `image/*` 外部打开方式查看图片。
 
@@ -43,8 +43,8 @@ MiniPic is a native Android gallery and comic reader designed for smartwatches, 
 - 支持缩放、平移和连续切换图片；表冠以屏幕中心、双击后滑动以第二次触点、双指缩放以两指中点作为缩放锚点。
 - 处理 EXIF 方向，避免旋转照片显示方向错误。
 - 高倍率查看时按当前视口解码图片区域，降低大图一次性加载的内存压力。
-- 支持复制、移动、删除、临时旋转、设置封面以及隐藏或公开图片。适屏时相邻图随手指滑入；放大时优先平移，到达上下边缘后才开始切图拖动。松手时净拖距离超过 20 dp 翻一张，否则回弹；首尾不循环。
-- 查看器按实际视口预取前后各一张，动画图只预取首帧，成为当前图片后播放。若尚未准备好则保留原图；失败不会跳过坏图。
+- 支持复制、移动、重命名（支持前导 `.` 自动切换显隐）、删除、临时旋转、设置封面以及隐藏或公开图片；删除、移动、隐藏时原地保留当前相册浏览位置，复制后零重解码瞬时返回。适屏时相邻图随手指滑入；放大时优先平移，到达上下边缘后才开始切图拖动。松手时净拖距离超过 20 dp 翻一张，否则回弹；首尾不循环。
+- 查看器按实际视口预取前后各一张并支持并行解码与占位页立即切换，切图全程两图保持刚性相对静止，动画图只预取首帧，成为当前图片后播放；失败不会跳过坏图。
 - 表冠换算后累计到 80 即请求翻页。快速滚动也逐张显示，不跨过仍在加载的图片。普通看图与漫画的表冠缩放响应为原先的 75%，触摸缩放和其他滚动不变。
 
 ### 漫画模式

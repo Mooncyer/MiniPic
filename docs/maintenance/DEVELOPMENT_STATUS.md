@@ -1,6 +1,6 @@
 # MiniPic 开发状态
 
-当前版本为 **0.2.0（versionCode 17）**，升级至 MiniUI 0.2.0-Beta 与 AGP 9.5.3 / Gradle 9.9.4 / Kotlin 2.5.0 / compileSdk 36，完成深色模式系统适配、滑动惯性/冷邻图跟手优化、全路径水平推拉与实时边缘视差转场、全应用动画一致性统一（`MotionSwitchRow`、`AlbumItemAnimator`、曲线/时长与系统栏时机统一、`PhotoView`/`MangaView` 离屏保留与冷图/封面淡入）、API 33+ 预测性返回、主页设置入口、看图浮层工具栏、缩放双击复位、`.nomedia` 过滤与漫画断点续读。
+当前版本为 **0.2.1（versionCode 25）**，带来切图刚性相对静止、占位页立即切换与并行解码、设置/操作页实时拖动悬停预览、漫画模式动态解码窗口、删除/移动/隐藏原地保留浏览位置与复制瞬时返回、图片重命名（支持前导 `.` 自动显隐）、无描边高对比相册标题底栏、相册置顶、6 态相册/图片排序及全应用弹窗右滑返回。
 工程目录：仓库中的 `android/`。
 
 ## 项目定位
@@ -13,9 +13,20 @@ MiniPic 是面向 Android 手表、优先适配 OPPO Watch OWW211 的原生图�
 - Kotlin 2.5.0（AGP 内置）、Java 17、AGP 9.5.3、Gradle 9.9.4（固定 `distributionSha256Sum`）。
 - compileSdk 36、targetSdk 35、minSdk 23；RecyclerView 1.4.0、ExifInterface 1.4.2、AndroidX Test runner 1.7.0 / ext:junit 1.3.0。
 - 支持 armeabi-v7a、arm64-v8a 和 Universal APK。
-- 源码入口 `android/app/src/main/java/mini/pic/MainActivity.kt`；已拆分出 `MediaOperations.kt`、`ImageDecoding.kt`、`GalleryCache.kt`、`PhotoView.kt`、`MangaView.kt`、`MangaProgress.kt`、`GestureFrameLayout.kt`、`ZoomGestureHelper.kt`、`MotionSwitchRow.kt`、`AlbumItemAnimator.kt`、`AppExecutors.kt`、`AppIntents.kt`（原 `DragFrame.kt` 已由 MiniUI `MiniDragFrame` 替代）。
+- 源码入口 `android/app/src/main/java/mini/pic/MainActivity.kt`；已拆分出 `MediaOperations.kt`、`ImageDecoding.kt`、`GalleryCache.kt`、`GallerySort.kt`、`PhotoMutations.kt`、`PhotoVisibility.kt`、`PhotoView.kt`、`MangaView.kt`、`MangaProgress.kt`、`GestureFrameLayout.kt`、`ZoomGestureHelper.kt`、`MotionSwitchRow.kt`、`AlbumItemAnimator.kt`、`AppExecutors.kt`、`AppIntents.kt`。
 
 ## 版本记录
+
+### 0.2.1
+
+- **切图刚性对齐与预解码优化**：移除 `PhotoView` 中 `pageEntryBias` 导致的信箱图反向偏移，`positionViewerPages()` 保持恒定页距与上一张原缩放/平移状态；`neighborPreviewBytes()` 统一上限（`8_000_000 px × 4 B`），`takeViewerPreview()` 复用 `cachedTimestampMatches()` 修复 MediaStore 秒级时间戳失配；API 28+ 预解码及预算内静态图统一为 sRGB 软件位图，API < 28 支持满适屏预览直接提升，切走当前图时零拷贝复用不可变位图，并调高 `viewerPrefetchIo` 优先级。
+- **占位页立即切换与并行解码**：触摸及表冠切向未解码图直接进入占位页并即时渲染；`imageIo` 升级为 `2..4` 线程并行解码池，离开页面时才中断在途解码，复用同路径任务。
+- **实时拖动悬停预览与操作页缓存**：双 `MiniDragFrame` 驱动主页左滑进设置页、看图页左滑进操作页的实时跟手预览，与 `pushHorizontal` Z 序/缓动/时长一致；`Page.ACTIONS` 独立预热缓存并在冷启动拖动时延迟填充按钮。
+- **漫画模式动态解码窗口**：替换硬编码 `MANGA_BITMAP_KEEP_RADIUS = 2` 为按视口高度、缩放倍数和页面几何计算的动态加载/滞回保留窗口（保底 `minRadius = 2`）。
+- **文件操作原地体验优化**：新增 `PhotoMutations.kt`（`applyPhotoMutation()`）与 `mangaOffsetAfterPageRemoval()`，删除/移动/隐藏不再退出当前相册（清空时才返回主页），即时更新内存 `albums`、封面与漫画进度并异步原子落盘 `album_cache.json`；保留跨 `ACTIONS` / `PICK_ALBUM` 的邻图预览缓存；`MangaView.removePageAt()` / `replacePageAt()` 原地移除或替换单页；`MediaOperations.copy()` 返回目标 `Pic` 使复制与源删除失败可零重解码瞬时返回，并新增 `photoFileOpInProgress` 并发保护。
+- **图片重命名**：操作页「移动」与「旋转」之间新增「重命名」（复用 `PhotoVisibilityFiles` 原子 `O_EXCL` / `O_NOFOLLOW` 机制），支持以 `.` 开头的隐藏文件名与去除前导 `.` 公开，自动按前导 `.` 与「扫描隐藏文件」设置决定显隐并区分提示文案。
+- **相册标题配色、置顶、排序与弹窗手势**：相册标题底栏及排序弹窗循环按钮统一换用无描边高对比配色（深色 `#313E50` 白字，浅色 `#DCE4F0` `#141C26`）；相册操作页顶部新增「置顶 / 取消置顶」（后置顶在前，双列行优先 `1 2 / 3 4 / 5 6`，右上角 `8dp` 强调色小圆点，随编辑迁移）；设置页「外观」分类下新增「排序方式」（双行摘要、无「完成」按钮单层弹窗，两个 6 态循环控件）；`GestureFrameLayout` 新增 `canDragRightFullScreen`（保护 `EditText` 与 `SeekBar`），`attachDialogSwipeBack()` 为全应用弹窗接入跟手右滑返回。
+- **CI 与测试**：JVM 单元测试 **87 项**，`androidTest` **61 项**已编译通过；`0.2.1-Beta`（`vc18`–`vc24`）已完成多轮构建与审查。
 
 ### 0.2.0
 

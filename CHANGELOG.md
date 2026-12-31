@@ -2,17 +2,17 @@
 
 MiniPic follows a lightweight release history. Detailed device and verification notes remain in [`docs/maintenance/DEVELOPMENT_STATUS.md`](docs/maintenance/DEVELOPMENT_STATUS.md).
 
-## [0.2.1-Beta] - 2026-12-30
+## [0.2.1] - 2026-12-31
 
-- 普通看图页切图刚性对齐：移除 `pageEntryBias` 引起的入场信箱图内部反向偏移，切换时上下两张图片（含放大/平移后的上一张原视觉状态）保持恒定间距与相对静止。
-- 预解码命中率与流畅度优化：`neighborPreviewBytes()` 内存上限与预览窗口解码上限保持一致（按视口尺寸 `4 B/px`，上限 `8,000,000 px`）；`takeViewerPreview()` 复用 `cachedTimestampMatches()` 修复 MediaStore 秒级时间戳失配；API 28+ 预解码及预算内静态图前台解码统一为 sRGB 软件位图；API < 28 支持满适屏预览直接提升；切走当前图时直接零拷贝复用其不可变位图至邻图缓存；`viewerPrefetchIo` 优先级调整为 `THREAD_PRIORITY_DEFAULT + THREAD_PRIORITY_LESS_FAVORABLE` 避免被后台 cgroup 限流。
-- 占位页立即切换与并行解码：触摸及表冠切向未解码完的图片时不再等待或回弹，直接播放动画切至占位页（若有低清预览/动图首帧则直接复用），解码完毕后立即渲染（支持动画途中与离场途中渲染）；`imageIo` 升级为 `2..4` 线程并行解码池，同时支持多张占位页并行解码并复用在途任务。
-- 设置页与操作页实时拖动悬停预览：主页左滑进入设置页与看图页左滑进入操作页统一使用 `MiniDragFrame` 与 `pushHorizontal` 同源 Z 序/缓动/时长，拖动过程中实时跟手悬停预览；操作页新增预热缓存与原地标题/按钮差量更新，冷启动拖动时先挂载轻壳并在首帧填充按钮。
+- 普通看图页切图刚性对齐与预解码优化：移除 `pageEntryBias` 引起的入场信箱图内部反向偏移，切换时上下两张图片（含放大/平移后的上一张原状态）保持恒定间距与相对静止；`neighborPreviewBytes()` 内存上限与预览窗口解码上限保持一致（按视口尺寸 `4 B/px`，上限 `8,000,000 px`），修复 MediaStore 秒级时间戳失配导致的预解码丢失，API 28+ 预解码及预算内静态图统一为 sRGB 软件位图，API < 28 支持满适屏预览直接提升，切走当前图时零拷贝复用不可变位图至邻图缓存，并调整 `viewerPrefetchIo` 线程优先级避免被后台限流。
+- 占位页立即切换与并行解码：触摸及表冠切向未解码完成的图片时不再等待或回弹，直接播放动画切至占位页（若有低清预览/动图首帧则直接复用），解码完毕后立即渲染（支持动画途中与离场途中渲染）；`imageIo` 升级为 `2..4` 线程并行解码池，支持多张占位页并行解码并复用在途任务。
+- 设置页与操作页实时拖动悬停预览：主页左滑进入设置页与看图页左滑进入操作页统一使用 `MiniDragFrame` 与 `pushHorizontal` 同源 Z 序、缓动与时长，支持跟手悬停预览；操作页新增预热缓存与原地标题/按钮差量更新，冷启动拖动时先挂载轻壳并在首帧填充按钮。
 - 漫画模式动态解码窗口：将硬编码 `MANGA_BITMAP_KEEP_RADIUS = 2` 替换为按实际视口高度、缩放倍数和页面几何计算的动态加载/滞回保留窗口（同时保底小屏 `minRadius = 2`），解决长屏（≥16:9）、横图多格及缩小时底部留空与边界抖动问题。
-- 文件操作体验优化（Part.2）：删除/移动/隐藏图片时不再退出当前相册，仅在相册清空时返回主页；新增纯函数 `applyPhotoMutation()` 与 `mangaOffsetAfterPageRemoval()`，操作成功后立即更新内存 `albums`、`coverPrefs`、`coverCache`、`mangaProgressPrefs` 并异步原子落盘 `album_cache.json`，同时标记 `albumsSelectionDirty` 以便返回主页时平滑 Diff 更新；保留跨 `ACTIONS` / `PICK_ALBUM` 的邻图预览缓存（普通看图首帧直出替代图），`MangaView.removePageAt()` 原地移除单页并平移已解码位图与滚动偏移；`MediaOperations.copy()` 返回目标 `Pic` 使复制与源删除失败可零重解码瞬时返回，并补充 `photoFileOpInProgress` 并发保护。
-- 图片重命名：操作页「移动」与「旋转」之间新增「重命名」入口（复用 `PhotoVisibilityFiles` 原子 `O_EXCL` / `O_NOFOLLOW` 防覆盖重命名机制）；支持将图片重命名为以 `.` 开头的隐藏文件名或去除前导 `.` 公开，自动根据文件名前导 `.` 与「扫描隐藏文件」设置决定显隐（隐藏时原地切换至相邻图或仅在清空时退回相册，公开/普通重命名保持原图、缩放与漫画阅读进度），并同步提示「已重命名 / 已重命名并隐藏 / 已重命名并公开」。
-- 相册标题底栏配色、置顶与排序：相册卡片标题底栏换用无描边高对比配色（深色 `#313E50` 白字，浅色 `#DCE4F0` 深字 `#141C26`）；相册操作页新增「置顶 / 取消置顶」（不受受保护目录限制，后置顶优先，双列行优先顺序 `1 2 / 3 4 / 5 6`），置顶卡片右上角显示强调色小圆点，重命名/删除时同步迁移置顶记录；设置页「外观」分类下新增「排序方式」入口，单层弹窗内提供两个点按即循环切换的 6 态控件（修改时间↓/↑、名称或文件名↑/↓、大小↓/↑），统一应用于主页/选册/选择器及普通看图，漫画模式始终按文件名自然排序。
-- 排序摘要换行与全应用弹窗滑动返回：「排序方式」入口描述改为相册与图片两行分隔显示；排序方式弹窗移除「完成」按钮并将两个循环切换控件改用与相册标题底栏同源的无描边高对比底色（深色 `#313E50` 白字，浅色 `#DCE4F0` 深字 `#141C26`），解决原 `SECONDARY` 按钮与弹窗 `surface` 1.00:1 同色问题；新增 `attachDialogSwipeBack()` 并扩展 `GestureFrameLayout` 支持 `canDragRightFullScreen`（自动保护 `EditText` 与 `SeekBar`），为应用内全部弹窗接入跟手右滑返回手势。
+- 文件操作原地保留与复制瞬时返回：删除、移动或隐藏图片时不再退出当前相册，仅在相册清空时返回主页；新增纯函数 `applyPhotoMutation()` 与 `mangaOffsetAfterPageRemoval()`，操作成功后立即更新内存 `albums`、`coverPrefs`、`coverCache`、`mangaProgressPrefs` 并异步原子落盘 `album_cache.json`，返回主页时通过 `DiffUtil` 平滑更新；保留跨 `ACTIONS` / `PICK_ALBUM` 的邻图预览缓存（普通看图首帧直出替代图），`MangaView.removePageAt()` 原地移除单页并平移已解码位图与滚动偏移；`MediaOperations.copy()` 返回目标 `Pic` 使复制与源删除失败可零重解码瞬时返回，并补充 `photoFileOpInProgress` 并发保护。
+- 图片重命名：操作页「移动」与「旋转」之间新增「重命名」入口（复用 `PhotoVisibilityFiles` 原子 `O_EXCL` / `O_NOFOLLOW` 防覆盖重命名机制），支持重命名为以 `.` 开头的隐藏文件名或去除前导 `.` 公开，自动根据文件名前导 `.` 与「扫描隐藏文件」设置决定显隐并区分提示「已重命名 / 已重命名并隐藏 / 已重命名并公开」；普通重命名与公开保持原图、缩放与漫画阅读进度。
+- 相册标题底栏配色、置顶与排序：相册卡片标题底栏换用无描边高对比配色（深色 `#313E50` 白字，浅色 `#DCE4F0` 深字 `#141C26`）；相册操作页新增「置顶 / 取消置顶」（不受受保护目录限制，后置顶优先，双列行优先顺序 `1 2 / 3 4 / 5 6`），置顶卡片右上角显示强调色小圆点，重命名/隐藏/删除时同步迁移置顶记录；设置页「外观」分类下新增「排序方式」入口（摘要按相册、图片两行分隔），单层无「完成」按钮弹窗内提供两个高对比（同源 `#313E50` / `#DCE4F0`）点按即循环切换的 6 态控件（修改时间↓/↑、名称或文件名↑/↓、大小↓/↑），统一应用于主页/选册/选择器/默认封面及普通看图，漫画模式始终按文件名自然排序。
+- 全应用弹窗右滑返回：扩展 `GestureFrameLayout` 支持 `canDragRightFullScreen`（自动保护 `EditText` 与 `SeekBar`），新增 `attachDialogSwipeBack()` 为应用内全部弹窗接入跟手右滑返回关闭手势。
+- CI 与测试：新增 `MangaWindowTest`、`PhotoMutationsTest`、`GallerySortTest` 及多项 `PhotoVisibilityTest` / `ViewerRegressionTest` 用例；**87 项** JVM 单元测试、Android Lint、Debug / `androidTest` 编译（**61 项**仪器测试）与签名 Release APK 校验均在 CI 通过（`connectedDebugAndroidTest` 待后续设备回归）。
 
 ## [0.2.0] - 2026-12-30
 
