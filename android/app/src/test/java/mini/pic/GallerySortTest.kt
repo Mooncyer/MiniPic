@@ -59,7 +59,7 @@ class GallerySortTest {
         assertEquals(listOf(b, a, c, empty), sortAlbums(albums, SortMode.MODIFIED_DESC, emptyList()).map { it.first })
         assertEquals(listOf(c, a, b, empty), sortAlbums(albums, SortMode.MODIFIED_ASC, emptyList()).map { it.first })
         assertEquals(listOf(c, a, b, empty), sortAlbums(albums, SortMode.NAME_ASC, emptyList()).map { it.first })
-        assertEquals(listOf(b, a, c, empty), sortAlbums(albums, SortMode.NAME_DESC, emptyList()).map { it.first })
+        assertEquals(listOf(empty, b, a, c), sortAlbums(albums, SortMode.NAME_DESC, emptyList()).map { it.first })
         assertEquals(listOf(c, a, b, empty), sortAlbums(albums, SortMode.SIZE_DESC, emptyList()).map { it.first })
         assertEquals(listOf(empty, b, a, c), sortAlbums(albums, SortMode.SIZE_ASC, emptyList()).map { it.first })
 
@@ -69,7 +69,7 @@ class GallerySortTest {
         pinned = togglePinnedAlbum(pinned, c)
         assertEquals(listOf(c, a), pinned)
         assertEquals(listOf(c, a, b, empty), sortAlbums(albums, SortMode.MODIFIED_DESC, pinned).map { it.first })
-        assertEquals(listOf(c, a, b, empty), sortAlbums(albums, SortMode.NAME_DESC, pinned).map { it.first })
+        assertEquals(listOf(c, a, empty, b), sortAlbums(albums, SortMode.NAME_DESC, pinned).map { it.first })
 
         // Unpin C -> A stays pinned at index 0.
         pinned = togglePinnedAlbum(pinned, c)
