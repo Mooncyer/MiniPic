@@ -1431,6 +1431,82 @@ class ViewerRegressionTest {
         await { field("page") == Page.ACTIONS && root.childCount == 1 && root.getChildAt(0) === actions && actions.translationX == 0f }
     }
 
+    @Test fun inPlacePhotoRemovalKeepsViewerOpenAndRetainsNeighborPreview() {
+        val list = pics.take(3)
+        val folder = dir.absolutePath
+        val reconcile = MainActivity::class.java.getDeclaredMethod(
+            "reconcileRemovedPhotoInViewer",
+            String::class.java,
+            String::class.java,
+            Boolean::class.javaPrimitiveType,
+            Pic::class.java,
+        ).apply { isAccessible = true }
+        main {
+            activityAlbums().apply {
+                clear()
+                put(folder, list.toMutableList())
+            }
+            show(list, 0)
+        }
+        awaitImage(0, list)
+        await { previewReady(list[1]) && field("animating") == false }
+
+        // Entering ACTIONS must keep prefetched neighbor previews for instant replacement on delete/move.
+        main { invoke("animateSlideToActions") }
+        await { field("page") == Page.ACTIONS && field("animating") == false }
+        main { assertTrue(previewReady(list[1])) }
+
+        // Remove first photo (index 0): viewer stays open on list[1] at index 0.
+        main { reconcile.invoke(activity, list[0].path, folder, false, null) }
+        await { field("page") == Page.VIEWER && field("animating") == false }
+        main {
+            assertEquals(0, field("viewerIndex"))
+            assertEquals(listOf(list[1], list[2]), field("viewerPics"))
+            assertEquals(listOf(list[1], list[2]), activityAlbums()[folder])
+            assertEquals(true, field("albumsSelectionDirty"))
+            assertTrue(photo().hasImage())
+        }
+
+        // Remove last photo while viewing it: clamps back to index 0 (list[1]).
+        main {
+            show(listOf(list[1], list[2]), 1)
+        }
+        awaitImage(1, listOf(list[1], list[2]))
+        await { field("animating") == false }
+        main { reconcile.invoke(activity, list[2].path, folder, false, null) }
+        await { field("page") == Page.VIEWER && field("animating") == false }
+        main {
+            assertEquals(0, field("viewerIndex"))
+            assertEquals(listOf(list[1]), field("viewerPics"))
+        }
+
+        // Remove final remaining photo: gracefully returns to ALBUMS and removes empty unsigned album.
+        main { reconcile.invoke(activity, list[1].path, folder, false, null) }
+        await { field("page") == Page.ALBUMS && field("animating") == false }
+        main { assertFalse(activityAlbums().containsKey(folder)) }
+    }
+
+    @Test fun mangaViewRemovePageAtShiftsBitmapsAndReturnsFalseForLastPage() {
+        val list = pics.take(3)
+        prefs.edit().putBoolean("mangaMode", true).commit()
+        main { show(list, 0) }
+        await { field("mangaViewer") != null && field("animating") == false && mangaFieldBoolean("layoutReady") }
+        val bitmapsField = MangaView::class.java.getDeclaredField("bitmaps").apply { isAccessible = true }
+        val pageListField = MangaView::class.java.getDeclaredField("pageList").apply { isAccessible = true }
+        await { (bitmapsField.get(manga()) as Map<*, *>).containsKey(1) }
+        val originalPage1Bitmap = main { (bitmapsField.get(manga()) as Map<*, *>)[1] }
+        main {
+            assertTrue(manga().removePageAt(0))
+            val pages = pageListField.get(manga()) as List<*>
+            val bitmaps = bitmapsField.get(manga()) as Map<*, *>
+            assertEquals(2, pages.size)
+            assertSame(originalPage1Bitmap, bitmaps[0])
+            assertTrue(manga().removePageAt(0))
+            assertEquals(1, (pageListField.get(manga()) as List<*>).size)
+            assertFalse(manga().removePageAt(0))
+        }
+    }
+
     private fun dispatchScroll(axis: Int, value: Float): Boolean {
         val properties = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE }
         val coords = MotionEvent.PointerCoords().apply { x = 1f; y = 1f; setAxisValue(axis, value) }

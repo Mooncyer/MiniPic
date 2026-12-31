@@ -119,8 +119,9 @@ class MangaView(
 ) : View(context), ViewerSurface {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val drawRect = RectF()
-    private val metrics = arrayOfNulls<MangaPageMetrics>(pages.size)
-    private val pageTops = FloatArray(pages.size + 1)
+    private val pageList = pages.toMutableList()
+    private val metrics = ArrayList<MangaPageMetrics?>(pages.size).apply { repeat(pages.size) { add(null) } }
+    private var pageTops = FloatArray(pages.size + 1)
     private val bitmaps = hashMapOf<Int, Bitmap>()
     private val bitmapScales = hashMapOf<Int, Float>()
     private val loading = hashSetOf<Int>()
@@ -137,6 +138,7 @@ class MangaView(
     private val scroller = OverScroller(context)
     private var resetAnimator: ValueAnimator? = null
     private var generation = 0L
+    private var pageMutationGeneration = 0L
     private var sizesRequested = false
     private var pendingMetrics = 0
     private var layoutReady = false
@@ -211,8 +213,53 @@ class MangaView(
     }
 
     internal fun currentProgress(): MangaReadingProgress? {
-        if (!layoutReady || pages.isEmpty()) return null
-        return calculateMangaProgress(pages, pageTops, contentOffset, zoom)
+        if (!layoutReady || pageList.isEmpty()) return null
+        return calculateMangaProgress(pageList, pageTops, contentOffset, zoom)
+    }
+
+    internal fun currentPageIndex(): Int = currentPage.coerceIn(0, (pageList.size - 1).coerceAtLeast(0))
+
+    /**
+     * Removes a page in-place while preserving already-decoded bitmaps for remaining pages.
+     * Returns false when the layout is not ready, index is invalid, or this was the last page.
+     */
+    internal fun removePageAt(index: Int): Boolean {
+        if (!layoutReady || index !in pageList.indices || pageList.size <= 1) return false
+        cancelResetAnimation()
+        stopFling()
+        pageMutationGeneration++
+        bitmapFutures.values.forEach { it.cancel(true) }
+        bitmapFutures.clear()
+        loading.clear()
+        val nextOffset = mangaOffsetAfterPageRemoval(pageTops, index, contentOffset, zoom, height)
+        pageList.removeAt(index)
+        metrics.removeAt(index)
+        buildPageOffsets()
+
+        val shiftedBitmaps = hashMapOf<Int, Bitmap>()
+        for ((key, bitmap) in bitmaps) {
+            if (key < index) shiftedBitmaps[key] = bitmap
+            else if (key > index) shiftedBitmaps[key - 1] = bitmap
+        }
+        bitmaps.clear()
+        bitmaps.putAll(shiftedBitmaps)
+
+        val shiftedScales = hashMapOf<Int, Float>()
+        for ((key, scale) in bitmapScales) {
+            if (key < index) shiftedScales[key] = scale
+            else if (key > index) shiftedScales[key - 1] = scale
+        }
+        bitmapScales.clear()
+        bitmapScales.putAll(shiftedScales)
+
+        contentOffset = nextOffset
+        clampPosition()
+        currentPage = findFirstIntersectingMangaPage(pageTops, pageList.size, contentOffset / zoom.coerceAtLeast(0.01f))
+            .coerceIn(0, pageList.size - 1)
+        evictFarBitmaps(currentPage)
+        scheduleVisibleLoads()
+        invalidate()
+        return true
     }
 
     override fun zoomBy(delta: Float) {
@@ -427,17 +474,18 @@ class MangaView(
     }
 
     private fun requestMetrics() {
-        if (sizesRequested || pages.isEmpty()) return
+        if (sizesRequested || pageList.isEmpty()) return
         sizesRequested = true
-        pendingMetrics = pages.size
+        pendingMetrics = pageList.size
         val token = generation
-        pages.forEachIndexed { index, page ->
+        val mutation = pageMutationGeneration
+        pageList.forEachIndexed { index, page ->
             val future = executor.submit {
                 if (token != generation || Thread.currentThread().isInterrupted) return@submit
                 val value = try { readMetrics(page) } catch (_: Exception) { null }
                 if (token != generation || Thread.currentThread().isInterrupted) return@submit
                 post {
-                    if (token != generation || !isAttachedToWindow) return@post
+                    if (token != generation || mutation != pageMutationGeneration || !isAttachedToWindow) return@post
                     metrics[index] = value?.takeIf { it.width > 0 && it.height > 0 } ?: MangaPageMetrics(1, 1)
                     pendingMetrics--
                     if (pendingMetrics == 0) {
@@ -446,7 +494,7 @@ class MangaView(
                         layoutReady = true
                         if (!restoredInitialPage) {
                             restoredInitialPage = true
-                            val clamped = initialPage.coerceIn(pages.indices)
+                            val clamped = initialPage.coerceIn(pageList.indices)
                             val pageTop = pageTops[clamped]
                             val pageSpan = pageTops[clamped + 1] - pageTop
                             contentOffset = (pageTop + initialPageOffsetRatio.coerceIn(0f, 0.999f) * pageSpan) * zoom
@@ -463,13 +511,14 @@ class MangaView(
     }
 
     private fun buildPageOffsets() {
+        if (pageTops.size != pageList.size + 1) pageTops = FloatArray(pageList.size + 1)
         pageTops[0] = 0f
-        for (index in pages.indices) pageTops[index + 1] = pageTops[index] + pageHeight(metrics[index])
+        for (index in pageList.indices) pageTops[index + 1] = pageTops[index] + pageHeight(metrics[index])
     }
 
     private fun currentLoadRange(): IntRange = mangaPageWindow(
         pageTops = pageTops,
-        pageCount = pages.size,
+        pageCount = pageList.size,
         contentOffset = contentOffset,
         viewportHeight = height,
         zoom = zoom,
@@ -479,7 +528,7 @@ class MangaView(
 
     private fun currentKeepRange(center: Int = currentPage): IntRange = mangaPageWindow(
         pageTops = pageTops,
-        pageCount = pages.size,
+        pageCount = pageList.size,
         contentOffset = contentOffset,
         viewportHeight = height,
         zoom = zoom,
@@ -490,7 +539,7 @@ class MangaView(
     )
 
     private fun scheduleVisibleLoads() {
-        if (width <= 0 || pages.isEmpty() || !layoutReady) return
+        if (width <= 0 || pageList.isEmpty() || !layoutReady) return
         for (index in currentLoadRange()) {
             requestBitmap(index)
         }
@@ -503,12 +552,14 @@ class MangaView(
         if (bitmaps[index] != null && existingScale != null && existingScale >= targetScale * .85f) return
         loading += index
         val token = generation
-        val page = pages[index]
+        val mutation = pageMutationGeneration
+        val page = pageList[index]
         val targetWidth = (width * targetScale).roundToInt().coerceIn(1, 2400)
         val future = executor.submit {
             if (token != generation || Thread.currentThread().isInterrupted) return@submit
             val bitmap = try { loadBitmap(page, targetWidth) } catch (_: Exception) { null }
             post {
+                if (mutation != pageMutationGeneration) return@post
                 loading -= index
                 bitmapFutures.remove(index)
                 if (token != generation || !isAttachedToWindow) return@post
@@ -526,7 +577,7 @@ class MangaView(
     }
 
     private fun evictFarBitmaps(center: Int) {
-        if (!layoutReady || pages.isEmpty()) return
+        if (!layoutReady || pageList.isEmpty()) return
         val keep = currentKeepRange(center)
         val iterator = bitmaps.iterator()
         while (iterator.hasNext()) {

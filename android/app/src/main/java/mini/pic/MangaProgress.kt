@@ -45,6 +45,28 @@ internal fun remapMangaProgress(
     return progress.copy(pagePath = newPath)
 }
 
+internal fun mangaOffsetAfterPageRemoval(
+    pageTops: FloatArray,
+    removedIndex: Int,
+    contentOffset: Float,
+    zoom: Float,
+    viewportHeight: Int,
+): Float {
+    val pageCount = pageTops.size - 1
+    if (pageCount <= 1 || removedIndex !in 0 until pageCount || !zoom.isFinite() || zoom <= 0f) return 0f
+    val removedTop = pageTops[removedIndex] * zoom
+    val removedBottom = pageTops[removedIndex + 1] * zoom
+    val removedHeight = (removedBottom - removedTop).coerceAtLeast(0f)
+    val newTotal = (pageTops[pageCount] * zoom - removedHeight).coerceAtLeast(0f)
+    val maxOffset = (newTotal - viewportHeight.coerceAtLeast(0)).coerceAtLeast(0f)
+    val adjusted = when {
+        removedBottom <= contentOffset -> contentOffset - removedHeight
+        removedTop < contentOffset -> removedTop
+        else -> contentOffset
+    }
+    return adjusted.coerceIn(0f, maxOffset)
+}
+
 internal fun encodeMangaProgress(progress: MangaReadingProgress): String =
     "${progress.pageIndex}\t${progress.pageOffsetRatio}\t${progress.pagePath}"
 

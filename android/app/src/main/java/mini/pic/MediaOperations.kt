@@ -167,11 +167,11 @@ internal class MediaOperations(
         null
     }
 
-    fun copy(albumFolder: String, srcPath: String, fileName: String): Boolean {
-        val relativeFolder = relativeFolderPath(storage, File(albumFolder)) ?: return false
+    fun copy(albumFolder: String, srcPath: String, fileName: String): Pic? {
+        val relativeFolder = relativeFolderPath(storage, File(albumFolder)) ?: return null
         val safeRequestedName = sanitizeTransferFileName(fileName)
         val expectedLength = sourceLength(srcPath)
-        val source = openSourceStream(srcPath) ?: return false
+        val source = openSourceStream(srcPath) ?: return null
         if (Build.VERSION.SDK_INT >= 29) {
             var inserted: Uri? = null
             try {
@@ -194,11 +194,14 @@ internal class MediaOperations(
                 if (resolver.update(inserted, committed, null, null) <= 0) {
                     throw IOException(context.getString(R.string.destination_commit_failed))
                 }
-                return true
+                val destFile = File(albumFolder, safeName)
+                val modified = destFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                val size = destFile.length().takeIf { it > 0L } ?: copied
+                return Pic(destFile.absolutePath, albumFolder, modified, size)
             } catch (_: Exception) {
                 try { inserted?.let { resolver.delete(it, null, null) } } catch (_: Exception) {}
                 try { source.close() } catch (_: Exception) {}
-                return false
+                return null
             }
         }
 
@@ -227,11 +230,11 @@ internal class MediaOperations(
                 throw IOException(context.getString(R.string.destination_write_failed))
             }
             notifyMediaScanner(destination.absolutePath)
-            true
+            Pic(destination.absolutePath, dir.absolutePath, destination.lastModified(), copied)
         } catch (_: Exception) {
             try { tempFile?.delete() } catch (_: Exception) {}
             try { source.close() } catch (_: Exception) {}
-            false
+            null
         }
     }
 

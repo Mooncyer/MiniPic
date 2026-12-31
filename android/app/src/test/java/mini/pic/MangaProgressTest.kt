@@ -57,4 +57,22 @@ class MangaProgressTest {
         assertEquals(sibling, remapMangaProgress(sibling, source, renamed))
         assertNull(remapMangaProgress(progress, source, null))
     }
+
+    @Test fun adjustsOffsetWhenRemovingMangaPage() {
+        // Pages: [0..500], [500..1200], [1200..2000], [2000..2600]
+        val tops = floatArrayOf(0f, 500f, 1200f, 2000f, 2600f)
+
+        // Removing page 0 (0..500) strictly above offset 1000 keeps pixels frozen -> 500
+        assertEquals(500f, mangaOffsetAfterPageRemoval(tops, removedIndex = 0, contentOffset = 1000f, zoom = 1f, viewportHeight = 400), 0.001f)
+        // With zoom 2f: removed height is 1000, offset 1600 -> 600
+        assertEquals(600f, mangaOffsetAfterPageRemoval(tops, removedIndex = 0, contentOffset = 1600f, zoom = 2f, viewportHeight = 400), 0.001f)
+        // Removing page 1 (500..1200) containing viewport top 800 aligns to page 1's top (500)
+        assertEquals(500f, mangaOffsetAfterPageRemoval(tops, removedIndex = 1, contentOffset = 800f, zoom = 1f, viewportHeight = 400), 0.001f)
+        // Removing page 3 (2000..2600) below viewport top 600 keeps offset 600
+        assertEquals(600f, mangaOffsetAfterPageRemoval(tops, removedIndex = 3, contentOffset = 600f, zoom = 1f, viewportHeight = 400), 0.001f)
+        // Removing last page when scrolled near bottom clamps to new maxOffset (2000 - 400 = 1600)
+        assertEquals(1600f, mangaOffsetAfterPageRemoval(tops, removedIndex = 3, contentOffset = 2200f, zoom = 1f, viewportHeight = 400), 0.001f)
+        // Single remaining page returns 0
+        assertEquals(0f, mangaOffsetAfterPageRemoval(floatArrayOf(0f, 500f), removedIndex = 0, contentOffset = 100f, zoom = 1f, viewportHeight = 400), 0.001f)
+    }
 }

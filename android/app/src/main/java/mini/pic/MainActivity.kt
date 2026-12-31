@@ -116,7 +116,9 @@ class MainActivity : Activity() {
                     photoTouchActive = false
                     queuedViewerSteps = 0
                     cancelViewerTransition()
-                    clearViewerPrefetch()
+                    if (value != Page.ACTIONS && value != Page.PICK_ALBUM) {
+                        clearViewerPrefetch()
+                    }
                 }
                 cancelViewerLoads(abortInFlight = true)
                 crownPages.reset()
@@ -149,6 +151,7 @@ class MainActivity : Activity() {
     private var albumActionFolder: String? = null
     private var albumEditInProgress = false
     private var photoVisibilityInProgress = false
+    private var photoFileOpInProgress = false
     private var activeDialog: Dialog? = null
     private val coverPrefs by lazy { getSharedPreferences("covers", MODE_PRIVATE) }
     private val mangaProgressPrefs by lazy { getSharedPreferences("manga_progress", MODE_PRIVATE) }
@@ -720,7 +723,7 @@ class MainActivity : Activity() {
             ensurePermissionAndScan()
             return
         }
-        if (scanning || albumEditInProgress || photoVisibilityInProgress || isFinishing || isDestroyed) return
+        if (scanning || albumEditInProgress || photoVisibilityInProgress || photoFileOpInProgress || isFinishing || isDestroyed) return
         permissionDenied = false
         scanning = true
         val includeHidden = prefs.getBoolean("hidden", false)
@@ -903,8 +906,9 @@ class MainActivity : Activity() {
         return null
     }
 
-    private fun discardViewerCache() {
+    private fun discardViewerCache(clearPreviews: Boolean = true) {
         currentPhotoPreview = null
+        if (clearPreviews) clearViewerPrefetch()
         val cached = cachedViewerPage ?: return
         cachedViewerPage = null
         findPhotoView(cached)?.release()
@@ -1341,16 +1345,20 @@ class MainActivity : Activity() {
         scheduleSettingsWarmup()
     }
 
-    private fun returnToViewer(invalidateCache: Boolean) {
+    private fun returnToViewer(
+        invalidateCache: Boolean,
+        preservePreviews: Boolean = false,
+        fallbackHostSize: Pair<Int, Int>? = null,
+    ) {
         if (invalidateCache) {
             discardActionsCache()
-            discardViewerCache()
+            discardViewerCache(clearPreviews = !preservePreviews)
         }
         if (page == Page.VIEWER || stableRoot.childCount == 0) {
-            replaceContent(buildViewerPage())
+            replaceContent(buildViewerPage(preservePreviews = preservePreviews, fallbackHostSize = fallbackHostSize))
             return
         }
-        popToPage(Page.VIEWER)
+        popToPage(Page.VIEWER, preservePreviews = preservePreviews, fallbackHostSize = fallbackHostSize)
     }
 
     private fun restoreAlbumsPage() {
@@ -1504,7 +1512,12 @@ class MainActivity : Activity() {
         return popToPage(target, dragOffsetX)
     }
 
-    private fun popToPage(target: Page, dragOffsetX: Float = 0f): Boolean {
+    private fun popToPage(
+        target: Page,
+        dragOffsetX: Float = 0f,
+        preservePreviews: Boolean = false,
+        fallbackHostSize: Pair<Int, Int>? = null,
+    ): Boolean {
         val current = stableRoot.getChildAt(stableRoot.childCount - 1) ?: return false
         val fromPage = page
         if (fromPage == Page.PICK_ALBUM && target != Page.PICK_ALBUM) pendingFileOp = null
@@ -1539,7 +1552,7 @@ class MainActivity : Activity() {
                         cachedViewerPage = null
                         candidate
                     } else {
-                        discardViewerCache()
+                        discardViewerCache(clearPreviews = !preservePreviews)
                         null
                     }
                 }
@@ -1563,7 +1576,12 @@ class MainActivity : Activity() {
         val incoming = cachedIncoming ?: when (target) {
             Page.ALBUMS -> buildAlbumsPage(activate = false)
             Page.SETTINGS -> settingsPage(activate = false)
-            Page.VIEWER -> buildViewerPage(activate = false, applyBars = false)
+            Page.VIEWER -> buildViewerPage(
+                activate = false,
+                applyBars = false,
+                preservePreviews = preservePreviews,
+                fallbackHostSize = fallbackHostSize,
+            )
             Page.ACTIONS -> buildActionsPage(activate = false)
             else -> buildAlbumsPage(activate = false)
         }
@@ -2018,14 +2036,24 @@ class MainActivity : Activity() {
         return null
     }
 
-    private fun loadViewerImage(photo: PhotoView, target: Int, rotationForLoad: Float, fromCrown: Boolean = false) {
+    private fun loadViewerImage(
+        photo: PhotoView,
+        target: Int,
+        rotationForLoad: Float,
+        fromCrown: Boolean = false,
+        fallbackHostSize: Pair<Int, Int>? = null,
+    ) {
         val pic = viewerPics.getOrNull(target) ?: return
         val path = pic.path
         val host = viewerHost ?: return
         val uri = if (path.startsWith("content:") || path.startsWith("file:")) Uri.parse(path)
             else Uri.fromFile(File(path))
-        val width = host.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1)
-        val height = host.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        val width = host.width.takeIf { it > 0 }
+            ?: fallbackHostSize?.first?.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val height = host.height.takeIf { it > 0 }
+            ?: fallbackHostSize?.second?.takeIf { it > 0 }
+            ?: resources.displayMetrics.heightPixels.coerceAtLeast(1)
         val initialDisplayName = if (uri.scheme == "content") path else File(uri.path ?: path).name
 
         fun cacheDecodedForCurrent(
@@ -2702,10 +2730,10 @@ class MainActivity : Activity() {
     }
 
     private fun runAlbumFolderEdit(source: File, destination: File?) {
-        if (albumEditInProgress || photoVisibilityInProgress) return
+        if (albumEditInProgress || photoVisibilityInProgress || photoFileOpInProgress) return
         ensureWriteAccess {
             if (albumActionFolder != source.path || page != Page.ALBUM_ACTIONS ||
-                albumEditInProgress || photoVisibilityInProgress) return@ensureWriteAccess
+                albumEditInProgress || photoVisibilityInProgress || photoFileOpInProgress) return@ensureWriteAccess
             albumEditInProgress = true
             io.execute {
                 val result = albumFolders.change(source, destination)
@@ -2964,10 +2992,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildViewerPage(activate: Boolean = true, applyBars: Boolean = true): View {
+    private fun buildViewerPage(
+        activate: Boolean = true,
+        applyBars: Boolean = true,
+        preservePreviews: Boolean = false,
+        fallbackHostSize: Pair<Int, Int>? = null,
+    ): View {
         cancelViewerLoads(abortInFlight = true)
         currentPhotoPreview = null
-        clearViewerPrefetch()
+        if (!preservePreviews) clearViewerPrefetch()
         cancelViewerTransition()
         viewerHost = null
         viewerOverlayBar = null
@@ -2996,7 +3029,7 @@ class MainActivity : Activity() {
         }
         viewer = photo
         host.addView(photo, FrameLayout.LayoutParams(-1, -1))
-        loadViewerImage(photo, viewerIndex, rotation)
+        loadViewerImage(photo, viewerIndex, rotation, fallbackHostSize = fallbackHostSize)
         scheduleActionsWarmup()
         return wrapWithViewerOverlay(host)
     }
@@ -3258,52 +3291,89 @@ class MainActivity : Activity() {
         loadCover(coverPath(folder, photos)) { drawable, fromCache ->
             thumbnail.setImageDrawable(wrapCoverTransition(placeholderColor, drawable, fromCache))
         }
-        return ui.itemRow(title = albumName(folder), leading = thumbnail) { executeFileOp(folder) }
+        return ui.itemRow(title = albumName(folder), leading = thumbnail) {
+            if (!photoFileOpInProgress && !albumEditInProgress && !photoVisibilityInProgress) {
+                executeFileOp(folder)
+            }
+        }
     }
 
     private fun executeFileOp(targetFolder: String) {
+        if (photoFileOpInProgress || albumEditInProgress || photoVisibilityInProgress) return
         val op = pendingFileOp ?: return
         val pic = viewerPics.getOrNull(viewerIndex) ?: return
+        if (op == PhotoAction.MOVE && targetFolder == pic.folder) return
         pendingFileOp = null
+        photoFileOpInProgress = true
         val srcPath = pic.path
+        val srcFolder = pic.folder
 
         fileIo.execute {
+            var copiedPic: Pic? = null
+            var keepEmptyAlbum = false
             val (result, errorDetails) = try {
                 check(op == PhotoAction.COPY || op == PhotoAction.MOVE)
                 val srcName = mediaOps.resolveDisplayName(srcPath)
-                if (!mediaOps.copy(targetFolder, srcPath, srcName)) {
-                    throw IOException(getString(R.string.file_write_failed))
-                }
+                val dest = mediaOps.copy(targetFolder, srcPath, srcName)
+                    ?: throw IOException(getString(R.string.file_write_failed))
+                copiedPic = dest
                 when {
                     op == PhotoAction.COPY -> FileOpResult.COPIED
-                    mediaOps.delete(srcPath) -> FileOpResult.MOVED
+                    mediaOps.delete(srcPath) -> {
+                        keepEmptyAlbum = srcFolder.isNotEmpty() && File(srcFolder, SIGNATURE).exists()
+                        FileOpResult.MOVED
+                    }
                     else -> FileOpResult.SOURCE_DELETE_FAILED
                 } to null
             } catch (e: Exception) {
                 FileOpResult.FAILED to e.localizedMessage
             }
             runOnUiThread {
+                photoFileOpInProgress = false
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val albumLabel = File(targetFolder).name.ifBlank { getString(R.string.storage) }
                 when (result) {
                     FileOpResult.COPIED -> {
                         toast(getString(R.string.copied_to_album, albumLabel))
-                        scan()
-                        returnToViewer(invalidateCache = true)
+                        if (copiedPic != null) {
+                            applyAlbumPhotoMutation(addedPic = copiedPic)
+                        } else {
+                            scan()
+                        }
+                        if (page == Page.PICK_ALBUM || page == Page.ACTIONS) {
+                            returnToViewer(invalidateCache = false)
+                        }
                     }
                     FileOpResult.MOVED -> {
                         toast(getString(R.string.moved_to_album, albumLabel))
-                        if (isExternal) finish() else { scan(); returnToAlbums() }
+                        if (isExternal) {
+                            finish()
+                        } else {
+                            reconcileRemovedPhotoInViewer(
+                                removedPath = srcPath,
+                                removedFolder = srcFolder,
+                                keepEmptySourceAlbum = keepEmptyAlbum,
+                                addedPic = copiedPic,
+                            )
+                        }
                     }
                     FileOpResult.SOURCE_DELETE_FAILED -> {
                         toast(getString(R.string.move_source_delete_failed))
-                        scan()
-                        returnToViewer(invalidateCache = true)
+                        if (copiedPic != null) {
+                            applyAlbumPhotoMutation(addedPic = copiedPic)
+                        } else {
+                            scan()
+                        }
+                        if (page == Page.PICK_ALBUM || page == Page.ACTIONS) {
+                            returnToViewer(invalidateCache = false)
+                        }
                     }
                     FileOpResult.FAILED -> {
                         val message = if (op == PhotoAction.COPY) R.string.copy_failed else R.string.move_failed
                         toast(getString(message, errorDetails ?: getString(R.string.unknown_error)))
-                        returnToViewer(invalidateCache = false)
+                        if (page == Page.PICK_ALBUM || page == Page.ACTIONS) {
+                            returnToViewer(invalidateCache = false)
+                        }
                     }
                 }
             }
@@ -3392,7 +3462,7 @@ class MainActivity : Activity() {
     // ══════════════════════════════════════════════════════════════════
 
     private fun runAction(action: PhotoAction) {
-        if (photoVisibilityInProgress) return
+        if (photoVisibilityInProgress || photoFileOpInProgress) return
         when (action) {
             PhotoAction.ROTATE -> { rotation = (rotation + 90f) % 360f; returnToViewer(invalidateCache = true) }
             PhotoAction.DELETE -> ensureWriteAccess { confirmDelete() }
@@ -3403,6 +3473,146 @@ class MainActivity : Activity() {
             PhotoAction.SET_COVER -> setAsCover()
             PhotoAction.HIDE, PhotoAction.PUBLISH -> runPhotoVisibilityChange(hide = action == PhotoAction.HIDE)
         }
+    }
+
+    private fun applyAlbumPhotoMutation(
+        removedPath: String? = null,
+        removedFolder: String? = null,
+        addedPic: Pic? = null,
+        keepEmptySourceAlbum: Boolean = false,
+        replacementPic: Pic? = null,
+        replacementIndex: Int? = null,
+        refreshCurrentList: Boolean = true,
+    ) {
+        if (removedPath != null) {
+            coverPrefs.edit().apply {
+                for ((folder, cover) in coverPrefs.all) {
+                    if (cover == removedPath) remove(folder)
+                }
+                apply()
+            }
+            if (!removedFolder.isNullOrEmpty()) {
+                val savedProgress = decodeMangaProgress(mangaProgressPrefs.getString(removedFolder, null))
+                if (savedProgress?.pagePath == removedPath) {
+                    mangaProgressPrefs.edit().apply {
+                        if (replacementPic != null && replacementIndex != null) {
+                            putString(
+                                removedFolder,
+                                encodeMangaProgress(MangaReadingProgress(replacementPic.path, replacementIndex, 0f)),
+                            )
+                        } else {
+                            remove(removedFolder)
+                        }
+                        apply()
+                    }
+                }
+            }
+        }
+        val mutation = applyPhotoMutation(
+            current = albums,
+            removedPath = removedPath,
+            removedFolder = removedFolder,
+            addedPic = addedPic,
+            includeHidden = prefs.getBoolean("hidden", false),
+            keepEmptySourceAlbum = keepEmptySourceAlbum,
+        )
+        mutation.staleCoverPaths.forEach { coverCache.remove(it) }
+        albums.clear()
+        albums.putAll(mutation.snapshot)
+        albumsSelectionDirty = true
+        val snapshot = albums.mapValues { (_, items) -> items.toList() }
+        io.execute { galleryCache.save(snapshot) }
+        if (refreshCurrentList) {
+            when (page) {
+                Page.ALBUMS -> replaceAlbumsGrid()
+                Page.PICK_ALBUM -> rebuildAlbumPicker()
+                Page.SELECT_ALBUMS -> rebuildAlbumSelection()
+                else -> Unit
+            }
+        }
+    }
+
+    private fun reconcileRemovedPhotoInViewer(
+        removedPath: String,
+        removedFolder: String,
+        keepEmptySourceAlbum: Boolean,
+        addedPic: Pic? = null,
+    ) {
+        val editedIndex = viewerPics.indexOfFirst { it.path == removedPath }
+        if (editedIndex < 0) {
+            applyAlbumPhotoMutation(
+                removedPath = removedPath,
+                removedFolder = removedFolder,
+                addedPic = addedPic,
+                keepEmptySourceAlbum = keepEmptySourceAlbum,
+            )
+            return
+        }
+        val selected = viewerIndex == editedIndex
+        val updatedPics = viewerPics.toMutableList().apply { removeAt(editedIndex) }
+        val nextIndex = when {
+            updatedPics.isEmpty() -> null
+            selected -> photoIndexAfterRemoval(editedIndex, updatedPics.size)
+            viewerIndex > editedIndex -> viewerIndex - 1
+            else -> viewerIndex.coerceIn(updatedPics.indices)
+        }
+        val replacementPic = nextIndex?.let { updatedPics[it] }
+        viewerPics = updatedPics
+        viewerIndex = nextIndex ?: 0
+        if (selected) rotation = 0f
+
+        val inViewerFlow = page == Page.VIEWER || page == Page.ACTIONS || page == Page.PICK_ALBUM
+        applyAlbumPhotoMutation(
+            removedPath = removedPath,
+            removedFolder = removedFolder,
+            addedPic = addedPic,
+            keepEmptySourceAlbum = keepEmptySourceAlbum,
+            replacementPic = replacementPic,
+            replacementIndex = nextIndex,
+            refreshCurrentList = !inViewerFlow,
+        )
+        if (!inViewerFlow) return
+
+        if (nextIndex == null) {
+            returnToAlbums()
+            return
+        }
+
+        val manga = mangaViewer
+        if (manga != null) {
+            if (manga.removePageAt(editedIndex)) {
+                viewerIndex = manga.currentPageIndex().coerceIn(viewerPics.indices)
+                updateViewerCounter()
+                saveCurrentMangaProgress()
+                discardActionsCache()
+                returnToViewer(invalidateCache = false)
+            } else {
+                mangaProgressPrefs.edit()
+                    .putString(removedFolder, encodeMangaProgress(MangaReadingProgress(updatedPics[nextIndex].path, nextIndex, 0f)))
+                    .apply()
+                returnToViewer(invalidateCache = true)
+            }
+            return
+        }
+
+        viewerPrefetchWork.remove(removedPath)?.future?.cancel(true)
+        viewerPreviewCache.remove(removedPath)?.let(::dropViewerPreview)
+        if (!selected) {
+            updateViewerCounter()
+            prefetchViewerNeighbors()
+            discardActionsCache()
+            returnToViewer(invalidateCache = false)
+            return
+        }
+
+        val hostSize = viewerHost?.let { host ->
+            if (host.width > 0 && host.height > 0) host.width to host.height else null
+        }
+        returnToViewer(
+            invalidateCache = true,
+            preservePreviews = true,
+            fallbackHostSize = hostSize,
+        )
     }
 
     private fun photoVisibilityTarget(pic: Pic, hide: Boolean): PhotoVisibilityFiles.Target? {
@@ -3426,7 +3636,9 @@ class MainActivity : Activity() {
             viewerPics.getOrNull(index) === pic && intent === openedIntent
 
         ensureWriteAccess {
-            if (!stillAtTarget() || photoVisibilityInProgress || albumEditInProgress || !hasWriteAccess()) {
+            if (!stillAtTarget() || photoVisibilityInProgress || albumEditInProgress ||
+                photoFileOpInProgress || !hasWriteAccess()
+            ) {
                 return@ensureWriteAccess
             }
             photoVisibilityInProgress = true
@@ -3467,19 +3679,18 @@ class MainActivity : Activity() {
                 .apply()
         }
         coverCache.remove(oldPath)
-        coverCache.remove(updated.path)
-        val includeHidden = prefs.getBoolean("hidden", false)
-        val visibleAlbum = includeHidden || !hasHiddenPathComponent(updated.folder)
-        val photos = albums[updated.folder].orEmpty().filterNotTo(mutableListOf()) {
-            it.path == oldPath || it.path == updated.path
-        }
-        if (visibleAlbum && (includeHidden || !hasHiddenPathComponent(updated.path))) photos += updated
-        photos.sortWith(compareByDescending<Pic> { it.modified }.thenBy { it.path })
-        if (visibleAlbum && (photos.isNotEmpty() || keepEmptyAlbum)) {
-            albums[updated.folder] = photos
-        } else {
-            albums.remove(updated.folder)
-        }
+        val mutation = applyPhotoMutation(
+            current = albums,
+            removedPath = oldPath,
+            removedFolder = updated.folder,
+            addedPic = updated,
+            includeHidden = prefs.getBoolean("hidden", false),
+            keepEmptySourceAlbum = keepEmptyAlbum,
+        )
+        mutation.staleCoverPaths.forEach { coverCache.remove(it) }
+        albums.clear()
+        albums.putAll(mutation.snapshot)
+        albumsSelectionDirty = true
         val snapshot = albums.mapValues { (_, items) -> items.toList() }
         io.execute { galleryCache.save(snapshot) }
         when (page) {
@@ -3515,10 +3726,47 @@ class MainActivity : Activity() {
         viewerIndex = nextIndex ?: 0
         if (!visible && selected) rotation = 0f
         if (page == Page.VIEWER || page == Page.ACTIONS) {
+            val manga = mangaViewer
+            if (!visible && nextIndex != null) {
+                viewerPrefetchWork.remove(oldPath)?.future?.cancel(true)
+                viewerPreviewCache.remove(oldPath)?.let(::dropViewerPreview)
+            }
             when {
-                mangaViewer != null || nextIndex == null -> returnToAlbums()
-                returnFromActions -> returnToViewer(invalidateCache = true)
-                page == Page.VIEWER && selected -> replaceContent(buildViewerPage())
+                nextIndex == null -> returnToAlbums()
+                manga != null && !visible -> {
+                    if (manga.removePageAt(editedIndex)) {
+                        viewerIndex = manga.currentPageIndex().coerceIn(viewerPics.indices)
+                        updateViewerCounter()
+                        saveCurrentMangaProgress()
+                        discardActionsCache()
+                        if (returnFromActions || page == Page.VIEWER) {
+                            returnToViewer(invalidateCache = false)
+                        }
+                    } else {
+                        val replacement = viewerPics[nextIndex]
+                        mangaProgressPrefs.edit()
+                            .putString(updated.folder, encodeMangaProgress(MangaReadingProgress(replacement.path, nextIndex, 0f)))
+                            .apply()
+                        returnToViewer(invalidateCache = true)
+                    }
+                }
+                manga != null -> returnToAlbums()
+                returnFromActions -> {
+                    val hostSize = viewerHost?.let { host ->
+                        if (host.width > 0 && host.height > 0) host.width to host.height else null
+                    }
+                    returnToViewer(
+                        invalidateCache = true,
+                        preservePreviews = !visible,
+                        fallbackHostSize = hostSize,
+                    )
+                }
+                page == Page.VIEWER && selected -> {
+                    val hostSize = viewerHost?.let { host ->
+                        if (host.width > 0 && host.height > 0) host.width to host.height else null
+                    }
+                    replaceContent(buildViewerPage(preservePreviews = !visible, fallbackHostSize = hostSize))
+                }
                 page == Page.ACTIONS && selected -> {
                     val body = cachedActionsScaffold?.body ?: actionsBody
                     if (body != null) {
@@ -3533,21 +3781,35 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete() {
+        if (photoFileOpInProgress || albumEditInProgress || photoVisibilityInProgress) return
         val targetPic = viewerPics.getOrNull(viewerIndex) ?: return
         val targetPath = targetPic.path
+        val targetFolder = targetPic.folder
         dismissActiveDialog()
         val dialog = ui.confirm(
             getString(R.string.delete_photo_title), getString(R.string.delete_photo_message),
             getString(R.string.action_delete), getString(R.string.cancel), destructive = true,
         ) {
+            if (photoFileOpInProgress || albumEditInProgress || photoVisibilityInProgress) return@confirm
+            photoFileOpInProgress = true
             fileIo.execute {
                 val ok = mediaOps.delete(targetPath)
+                val keepEmptyAlbum = ok && targetFolder.isNotEmpty() && File(targetFolder, SIGNATURE).exists()
                 if (isFinishing || isDestroyed) return@execute
                 runOnUiThread {
+                    photoFileOpInProgress = false
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (ok) {
                         toast(getString(R.string.photo_deleted))
-                        if (isExternal) finish() else { scan(); returnToAlbums() }
+                        if (isExternal) {
+                            finish()
+                        } else {
+                            reconcileRemovedPhotoInViewer(
+                                removedPath = targetPath,
+                                removedFolder = targetFolder,
+                                keepEmptySourceAlbum = keepEmptyAlbum,
+                            )
+                        }
                     } else toast(getString(R.string.photo_delete_failed))
                 }
             }
@@ -3627,7 +3889,9 @@ class MainActivity : Activity() {
             else toast(getString(R.string.empty_album))
         }
         val longPress = View.OnLongClickListener {
-            if (page != Page.ALBUMS || animating || albumEditInProgress) return@OnLongClickListener true
+            if (page != Page.ALBUMS || animating || albumEditInProgress || photoFileOpInProgress || photoVisibilityInProgress) {
+                return@OnLongClickListener true
+            }
             animateSlideToAlbumActions(folder)
             true
         }
