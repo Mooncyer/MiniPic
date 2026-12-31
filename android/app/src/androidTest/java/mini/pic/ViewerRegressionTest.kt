@@ -1538,6 +1538,78 @@ class ViewerRegressionTest {
         }
     }
 
+    @Test fun albumPinOrderingAndSortSettingsCycle() {
+        val a = File(dir, "AlbumA").absolutePath
+        val b = File(dir, "AlbumB").absolutePath
+        val c = File(dir, "AlbumC").absolutePath
+        main {
+            activityAlbums().apply {
+                clear()
+                put(a, mutableListOf(Pic("$a/1.jpg", a, modified = 100L, size = 10L)))
+                put(b, mutableListOf(Pic("$b/1.jpg", b, modified = 300L, size = 30L)))
+                put(c, mutableListOf(Pic("$c/1.jpg", c, modified = 200L, size = 20L)))
+            }
+            prefs.edit()
+                .putString("home_sel", org.json.JSONArray(listOf(a, b, c)).toString())
+                .remove("pinned_albums")
+                .putString("albumSort", SortMode.MODIFIED_DESC.prefValue)
+                .putString("photoSort", SortMode.MODIFIED_DESC.prefValue)
+                .commit()
+            invoke("showAlbums")
+        }
+        val visibleFolders = {
+            val method = MainActivity::class.java.getDeclaredMethod("visibleAlbums").apply { isAccessible = true }
+            (method.invoke(activity) as List<*>).map { entry ->
+                entry!!.javaClass.getDeclaredField("folder").apply { isAccessible = true }.get(entry) as String
+            }
+        }
+        assertEquals(listOf(b, c, a), main(visibleFolders))
+
+        // Pin A then C -> newest-pinned C is first (row-major 1=C, 2=A, 3=B).
+        main {
+            val buildAlbumActions = MainActivity::class.java.getDeclaredMethod("buildAlbumActionsPage", String::class.java)
+                .apply { isAccessible = true }
+            val pageA = buildAlbumActions.invoke(activity, a) as View
+            findView(pageA) { it is android.widget.Button && it.text == activity.getString(R.string.album_pin) }!!
+                .performClick()
+        }
+        await { field("page") == Page.ALBUMS && field("animating") == false }
+        main {
+            val buildAlbumActions = MainActivity::class.java.getDeclaredMethod("buildAlbumActionsPage", String::class.java)
+                .apply { isAccessible = true }
+            val pageC = buildAlbumActions.invoke(activity, c) as View
+            findView(pageC) { it is android.widget.Button && it.text == activity.getString(R.string.album_pin) }!!
+                .performClick()
+        }
+        await { field("page") == Page.ALBUMS && field("animating") == false }
+        assertEquals(listOf(c, a, b), main(visibleFolders))
+
+        // Unpin C -> A stays pinned at index 0.
+        main {
+            val buildAlbumActions = MainActivity::class.java.getDeclaredMethod("buildAlbumActionsPage", String::class.java)
+                .apply { isAccessible = true }
+            val pageC = buildAlbumActions.invoke(activity, c) as View
+            findView(pageC) { it is android.widget.Button && it.text == activity.getString(R.string.album_unpin) }!!
+                .performClick()
+        }
+        await { field("page") == Page.ALBUMS && field("animating") == false }
+        assertEquals(listOf(a, b, c), main(visibleFolders))
+
+        // Verify sort dialog cycles directly without nested dialogs.
+        main {
+            invoke("showSortDialog")
+            val dialog = field("activeDialog") as android.app.Dialog
+            val root = dialog.window!!.decorView
+            val albumBtn = findView(root) {
+                it is android.widget.Button && it.text.toString().startsWith(activity.getString(R.string.sort_albums_label, ""))
+            } as android.widget.Button
+            albumBtn.performClick() // MODIFIED_DESC -> MODIFIED_ASC
+            assertEquals(SortMode.MODIFIED_ASC.prefValue, prefs.getString("albumSort", null))
+            dialog.dismiss()
+        }
+        assertEquals(listOf(a, c, b), main(visibleFolders))
+    }
+
     private fun dispatchScroll(axis: Int, value: Float): Boolean {
         val properties = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE }
         val coords = MotionEvent.PointerCoords().apply { x = 1f; y = 1f; setAxisValue(axis, value) }

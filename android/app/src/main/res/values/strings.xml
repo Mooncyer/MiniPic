@@ -102,4 +102,22 @@
     <string name="album_delete_message">Permanently delete the entire folder for “%1$s” and all its contents, including subfolders? This cannot be undone.</string>
     <string name="album_edit_failed">Could not edit the album. Check file access and the folder.</string>
     <string name="album_delete_failed">Could not delete the entire album. Some contents may have been removed.</string>
+    <string name="album_pin">Pin</string>
+    <string name="album_unpin">Unpin</string>
+    <string name="album_pinned">Album pinned</string>
+    <string name="album_unpinned">Album unpinned</string>
+    <string name="sort_order">Sort order</string>
+    <string name="sort_summary">Albums: %1$s · Photos: %2$s</string>
+    <string name="sort_albums_label">Albums: %1$s</string>
+    <string name="sort_photos_label">Photos: %1$s</string>
+    <string name="sort_mode_modified_desc">Modified ↓</string>
+    <string name="sort_mode_modified_asc">Modified ↑</string>
+    <string name="sort_mode_name_asc">File name ↑</string>
+    <string name="sort_mode_name_desc">File name ↓</string>
+    <string name="sort_album_name_asc">Name ↑</string>
+    <string name="sort_album_name_desc">Name ↓</string>
+    <string name="sort_mode_size_desc">Size ↓</string>
+    <string name="sort_mode_size_asc">Size ↑</string>
+    <string name="sort_manga_note">Manga mode always sorts by file name</string>
+    <string name="done">Done</string>
 </resources>

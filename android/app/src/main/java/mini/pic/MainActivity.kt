@@ -49,6 +49,9 @@ private const val SIGNATURE = GALLERY_SIGNATURE
 internal const val DOUBLE_TAP_ZOOM_RATE = 0.005f
 private const val COVER_CACHE_MAX_BYTES = 4 * 1024 * 1024
 private const val HOME_SEL_KEY = "home_sel"
+private const val PINNED_ALBUMS_KEY = "pinned_albums"
+private const val ALBUM_SORT_KEY = "albumSort"
+private const val PHOTO_SORT_KEY = "photoSort"
 private const val THEME_MODE_KEY = "themeMode"
 
 private const val STATE_PAGE = "state_page"
@@ -2447,11 +2450,119 @@ class MainActivity : Activity() {
         return column
     }
 
-    private fun visibleAlbums(): List<Pair<String, List<Pic>>> {
+    private data class AlbumEntry(val folder: String, val photos: List<Pic>, val pinned: Boolean)
+
+    private var sortSummaryView: TextView? = null
+
+    private val albumSortMode: SortMode
+        get() = SortMode.fromPref(prefs.getString(ALBUM_SORT_KEY, SortMode.MODIFIED_DESC.prefValue))
+
+    private val photoSortMode: SortMode
+        get() = SortMode.fromPref(prefs.getString(PHOTO_SORT_KEY, SortMode.MODIFIED_DESC.prefValue))
+
+    private fun pinnedAlbums(): List<String> {
+        val raw = try { prefs.getString(PINNED_ALBUMS_KEY, null) } catch (_: Exception) { null } ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val value = arr.optString(i)
+                    if (value.isNotEmpty() && value !in this) add(value)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun savePinnedAlbums(pinned: List<String>) {
+        prefs.edit().putString(PINNED_ALBUMS_KEY, JSONArray(pinned).toString()).apply()
+    }
+
+    private fun sortModeLabel(mode: SortMode, isAlbum: Boolean): String = getString(
+        when (mode) {
+            SortMode.MODIFIED_DESC -> R.string.sort_mode_modified_desc
+            SortMode.MODIFIED_ASC -> R.string.sort_mode_modified_asc
+            SortMode.NAME_ASC -> if (isAlbum) R.string.sort_album_name_asc else R.string.sort_mode_name_asc
+            SortMode.NAME_DESC -> if (isAlbum) R.string.sort_album_name_desc else R.string.sort_mode_name_desc
+            SortMode.SIZE_DESC -> R.string.sort_mode_size_desc
+            SortMode.SIZE_ASC -> R.string.sort_mode_size_asc
+        }
+    )
+
+    private fun sortSummaryText(): String = getString(
+        R.string.sort_summary,
+        sortModeLabel(albumSortMode, isAlbum = true),
+        sortModeLabel(photoSortMode, isAlbum = false),
+    )
+
+    private fun findTextViewByText(view: View, text: CharSequence): TextView? {
+        if (view is TextView && view.text == text) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findTextViewByText(view.getChildAt(i), text)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun showSortDialog() {
+        var currentAlbumSort = albumSortMode
+        var currentPhotoSort = photoSortMode
+        lateinit var albumButton: Button
+        lateinit var photoButton: Button
+        fun refreshLabels() {
+            albumButton.text = getString(R.string.sort_albums_label, sortModeLabel(currentAlbumSort, isAlbum = true))
+            photoButton.text = getString(R.string.sort_photos_label, sortModeLabel(currentPhotoSort, isAlbum = false))
+            sortSummaryView?.text = sortSummaryText()
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val space = dp(tokens.dimensions.spaceSm)
+            albumButton = ui.button(
+                getString(R.string.sort_albums_label, sortModeLabel(currentAlbumSort, isAlbum = true)),
+                MiniButtonStyle.SECONDARY,
+            ) {
+                currentAlbumSort = currentAlbumSort.next()
+                prefs.edit().putString(ALBUM_SORT_KEY, currentAlbumSort.prefValue).apply()
+                refreshLabels()
+                albumsSelectionDirty = true
+                replaceAlbumsGrid()
+            }
+            photoButton = ui.button(
+                getString(R.string.sort_photos_label, sortModeLabel(currentPhotoSort, isAlbum = false)),
+                MiniButtonStyle.SECONDARY,
+            ) {
+                currentPhotoSort = currentPhotoSort.next()
+                prefs.edit().putString(PHOTO_SORT_KEY, currentPhotoSort.prefValue).apply()
+                refreshLabels()
+                albumsSelectionDirty = true
+                replaceAlbumsGrid()
+            }
+            addView(albumButton, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = space })
+            addView(photoButton, LinearLayout.LayoutParams(-1, -2))
+            addView(TextView(this@MainActivity).apply {
+                text = getString(R.string.sort_manga_note)
+                textSize = tokens.dimensions.captionSp.toFloat()
+                setTextColor(tokens.colors.muted)
+                setPadding(dp(tokens.dimensions.spaceXs), space, dp(tokens.dimensions.spaceXs), 0)
+            })
+        }
+        showMiniDialog(
+            title = R.string.sort_order,
+            content = body,
+            actions = listOf(MiniAction(getString(R.string.done), MiniButtonStyle.PRIMARY) {}),
+        )
+    }
+
+    private fun visibleAlbums(): List<AlbumEntry> {
         val showFolders = homeSelectedFolders()
-        return albums.entries
-            .filter { it.key in showFolders }
-            .map { it.key to it.value }
+        val pinned = pinnedAlbums()
+        val pinnedSet = pinned.toSet()
+        val filtered = albums.filterKeys { it in showFolders }
+        return sortAlbums(filtered, albumSortMode, pinned).map { (folder, photos) ->
+            AlbumEntry(folder, photos, pinned = folder in pinnedSet)
+        }
     }
 
     private fun replaceAlbumsGrid() {
@@ -2459,7 +2570,7 @@ class MainActivity : Activity() {
     }
 
     private inner class AlbumAdapter : RecyclerView.Adapter<AlbumAdapter.Holder>() {
-        private var items: List<Pair<String, List<Pic>>> = emptyList()
+        private var items: List<AlbumEntry> = emptyList()
         private var lastEmptyKey: Int = -1
         val isEmpty get() = items.isEmpty()
 
@@ -2481,8 +2592,36 @@ class MainActivity : Activity() {
         }
 
         inner class Holder(val host: FrameLayout) : RecyclerView.ViewHolder(host) {
-            val card = ui.mediaCard().also {
-                host.addView(it, FrameLayout.LayoutParams(-1, -2))
+            val card = ui.mediaCard().also { mediaCard ->
+                // Apply Option A high-contrast title bar without any card border stroke.
+                val barColor = if (dark) 0xFF313E50.toInt() else 0xFFDCE4F0.toInt()
+                val titleColor = if (dark) 0xFFFFFFFF.toInt() else 0xFF141C26.toInt()
+                val radius = dp(tokens.dimensions.mediaRadius).toFloat()
+                mediaCard.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = radius
+                    setColor(barColor)
+                }
+                (mediaCard.getChildAt(1) as? TextView)?.apply {
+                    setBackgroundColor(barColor)
+                    setTextColor(titleColor)
+                }
+                host.addView(mediaCard, FrameLayout.LayoutParams(-1, -2))
+            }
+            val pinDot = View(this@MainActivity).apply {
+                val dotSize = dp(8)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(tokens.colors.accent)
+                    setStroke(dp(1).coerceAtLeast(1), bg)
+                }
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                visibility = View.GONE
+                val lp = FrameLayout.LayoutParams(dotSize, dotSize, Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(6)
+                    marginEnd = dp(6)
+                }
+                host.addView(this, lp)
             }
             val statusHost = FrameLayout(this@MainActivity).also {
                 host.addView(it, FrameLayout.LayoutParams(-1, -2))
@@ -2490,7 +2629,7 @@ class MainActivity : Activity() {
             var boundFolder: String? = null
         }
 
-        fun submitList(next: List<Pair<String, List<Pic>>>) {
+        fun submitList(next: List<AlbumEntry>) {
             val previous = items
             val prevEmptyKey = lastEmptyKey
             val oldCount = max(1, previous.size)
@@ -2500,7 +2639,7 @@ class MainActivity : Activity() {
                 override fun getNewListSize(): Int = newCount
                 override fun areItemsTheSame(oldPosition: Int, newPosition: Int): Boolean {
                     if (previous.isEmpty() || next.isEmpty()) return previous.isEmpty() && next.isEmpty()
-                    return previous[oldPosition].first == next[newPosition].first
+                    return previous[oldPosition].folder == next[newPosition].folder
                 }
                 override fun areContentsTheSame(oldPosition: Int, newPosition: Int): Boolean {
                     if (previous.isEmpty() || next.isEmpty()) return true
@@ -2528,6 +2667,7 @@ class MainActivity : Activity() {
             holder.card.tag = null
             holder.card.bind("", null, null)
             holder.card.setOnLongClickListener(null)
+            holder.pinDot.visibility = View.GONE
             MiniTransitions.cancelAndReset(holder.card)
             super.onViewRecycled(holder)
         }
@@ -2539,6 +2679,7 @@ class MainActivity : Activity() {
                 holder.card.visibility = View.GONE
                 holder.card.bind("", null, null)
                 holder.card.setOnLongClickListener(null)
+                holder.pinDot.visibility = View.GONE
                 holder.statusHost.visibility = View.VISIBLE
                 holder.statusHost.removeAllViews()
                 val statusView = when {
@@ -2565,9 +2706,10 @@ class MainActivity : Activity() {
             holder.statusHost.visibility = View.GONE
             holder.statusHost.removeAllViews()
             holder.card.visibility = View.VISIBLE
-            val (folder, photos) = items[position]
-            holder.boundFolder = folder
-            bindAlbumCard(holder, folder, photos)
+            val entry = items[position]
+            holder.boundFolder = entry.folder
+            holder.pinDot.visibility = if (entry.pinned) View.VISIBLE else View.GONE
+            bindAlbumCard(holder, entry.folder, entry.photos)
         }
     }
 
@@ -2607,6 +2749,10 @@ class MainActivity : Activity() {
 
             addView(ui.sectionHeader(getString(R.string.appearance)))
             addView(themeCard())
+            val initialSortSummary = sortSummaryText()
+            val sortRow = settingCard(getString(R.string.sort_order), initialSortSummary) { showSortDialog() }
+            sortSummaryView = findTextViewByText(sortRow, initialSortSummary)
+            addView(sortRow)
 
             addView(ui.sectionHeader(getString(R.string.section_tools)))
             addView(settingCard(getString(R.string.rescan), getString(R.string.rescan_summary)) { scan(); toast(getString(R.string.scanning)) })
@@ -2670,7 +2816,16 @@ class MainActivity : Activity() {
         albumActionFolder = folder
         val source = File(folder)
         val hidden = source.name.startsWith('.')
+        val isPinned = folder in pinnedAlbums()
         val actions = buildList {
+            add(MiniAction(getString(if (isPinned) R.string.album_unpin else R.string.album_pin), MiniButtonStyle.SECONDARY) {
+                val updated = togglePinnedAlbum(pinnedAlbums(), folder)
+                savePinnedAlbums(updated)
+                albumsSelectionDirty = true
+                toast(getString(if (isPinned) R.string.album_unpinned else R.string.album_pinned))
+                albumActionFolder = null
+                returnToAlbums()
+            })
             if (albumFolders.canEdit(source)) {
                 add(MiniAction(getString(R.string.album_rename), MiniButtonStyle.SECONDARY) { promptAlbumRename(source) })
                 add(MiniAction(getString(if (hidden) R.string.album_publish else R.string.album_hide), MiniButtonStyle.SECONDARY) {
@@ -2818,6 +2973,11 @@ class MainActivity : Activity() {
             val old = homeSelectedFolders()
             val updated = old.mapNotNull { relocatedAlbumPath(it, source, destination) }.toSet()
             if (updated != old) prefs.edit().putString(HOME_SEL_KEY, JSONArray(updated.toList()).toString()).apply()
+        }
+        if (prefs.contains(PINNED_ALBUMS_KEY)) {
+            val oldPinned = pinnedAlbums()
+            val updatedPinned = remapPinnedAlbums(oldPinned, source, destination)
+            if (updatedPinned != oldPinned) savePinnedAlbums(updatedPinned)
         }
     }
 
@@ -3189,7 +3349,9 @@ class MainActivity : Activity() {
             return
         }
         val currentFolder = viewerPics.getOrNull(viewerIndex)?.folder
-        val destinations = albums.filterKeys { pendingFileOp != PhotoAction.MOVE || it != currentFolder }
+        val filtered = albums.filterKeys { pendingFileOp != PhotoAction.MOVE || it != currentFolder }
+        val destinations = sortAlbums(filtered, albumSortMode, pinnedAlbums())
+        val destinationKeys = destinations.map { it.first }.toSet()
         if (destinations.isEmpty()) {
             body.removeAllViews()
             pickerRows.clear()
@@ -3199,7 +3361,7 @@ class MainActivity : Activity() {
             return
         }
         pickerEmptyView?.let { if (it.parent === body) body.removeView(it) }
-        val stale = pickerRows.keys.filter { it !in destinations.keys }
+        val stale = pickerRows.keys.filter { it !in destinationKeys }
         stale.forEach { folder ->
             pickerRows.remove(folder)?.let { if (it.parent === body) body.removeView(it) }
         }
@@ -3236,8 +3398,9 @@ class MainActivity : Activity() {
         stale.forEach { folder ->
             selectRows.remove(folder)?.let { if (it.parent === body) body.removeView(it) }
         }
+        val sortedFolders = sortAlbums(albums, albumSortMode, pinnedAlbums()).map { it.first }
         var insertIndex = 0
-        for (folder in albums.keys) {
+        for (folder in sortedFolders) {
             val existing = selectRows[folder]
             val row = if (existing != null) {
                 existing.setTitle(albumName(folder))
@@ -3267,7 +3430,8 @@ class MainActivity : Activity() {
         pickerBody = scaffold.body
         pickerRows.clear()
         pickerEmptyView = null
-        val destinations = albums.filterKeys { pendingFileOp != PhotoAction.MOVE || it != currentFolder }
+        val filtered = albums.filterKeys { pendingFileOp != PhotoAction.MOVE || it != currentFolder }
+        val destinations = sortAlbums(filtered, albumSortMode, pinnedAlbums())
         if (destinations.isEmpty()) {
             val empty = ui.status(MiniStatus.EMPTY, getString(R.string.no_destination_albums))
             pickerEmptyView = empty
@@ -3438,7 +3602,7 @@ class MainActivity : Activity() {
             selectEmptyView = empty
             scaffold.body.addView(empty)
         }
-        for (folder in albums.keys) {
+        for (folder in sortAlbums(albums, albumSortMode, pinnedAlbums()).map { it.first }) {
             val row = createAlbumSelectionRow(folder, currentSel)
             selectRows[folder] = row
             scaffold.body.addView(row)
@@ -4005,14 +4169,14 @@ class MainActivity : Activity() {
         getCoverPath(folder)?.takeIf { saved ->
             (prefs.getBoolean("hidden", false) || !hasHiddenPathComponent(saved)) &&
                 photos.any { it.path == saved } && File(saved).isFile
-        } ?: photos.firstOrNull()?.path
+        } ?: sortPhotos(photos, photoSortMode).firstOrNull()?.path
 
     private fun bindAlbumCard(holder: AlbumAdapter.Holder, folder: String, photos: List<Pic>) {
         val card = holder.card
         card.tag = folder
         val title = albumName(folder)
         val open = {
-            if (photos.isNotEmpty()) showViewer(photos, 0, Page.ALBUMS)
+            if (photos.isNotEmpty()) showViewer(sortPhotos(photos, photoSortMode), 0, Page.ALBUMS)
             else toast(getString(R.string.empty_album))
         }
         val longPress = View.OnLongClickListener {
@@ -4195,6 +4359,7 @@ class MainActivity : Activity() {
         discardViewerCache()
         discardActionsCache()
         selectBody = null
+        sortSummaryView = null
         selectRows.clear()
         selectEmptyView = null
         pickerBody = null

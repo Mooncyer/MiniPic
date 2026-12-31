@@ -11,6 +11,7 @@ MiniPic follows a lightweight release history. Detailed device and verification 
 - 漫画模式动态解码窗口：将硬编码 `MANGA_BITMAP_KEEP_RADIUS = 2` 替换为按实际视口高度、缩放倍数和页面几何计算的动态加载/滞回保留窗口（同时保底小屏 `minRadius = 2`），解决长屏（≥16:9）、横图多格及缩小时底部留空与边界抖动问题。
 - 文件操作体验优化（Part.2）：删除/移动/隐藏图片时不再退出当前相册，仅在相册清空时返回主页；新增纯函数 `applyPhotoMutation()` 与 `mangaOffsetAfterPageRemoval()`，操作成功后立即更新内存 `albums`、`coverPrefs`、`coverCache`、`mangaProgressPrefs` 并异步原子落盘 `album_cache.json`，同时标记 `albumsSelectionDirty` 以便返回主页时平滑 Diff 更新；保留跨 `ACTIONS` / `PICK_ALBUM` 的邻图预览缓存（普通看图首帧直出替代图），`MangaView.removePageAt()` 原地移除单页并平移已解码位图与滚动偏移；`MediaOperations.copy()` 返回目标 `Pic` 使复制与源删除失败可零重解码瞬时返回，并补充 `photoFileOpInProgress` 并发保护。
 - 图片重命名：操作页「移动」与「旋转」之间新增「重命名」入口（复用 `PhotoVisibilityFiles` 原子 `O_EXCL` / `O_NOFOLLOW` 防覆盖重命名机制）；支持将图片重命名为以 `.` 开头的隐藏文件名或去除前导 `.` 公开，自动根据文件名前导 `.` 与「扫描隐藏文件」设置决定显隐（隐藏时原地切换至相邻图或仅在清空时退回相册，公开/普通重命名保持原图、缩放与漫画阅读进度），并同步提示「已重命名 / 已重命名并隐藏 / 已重命名并公开」。
+- 相册标题底栏配色、置顶与排序：相册卡片标题底栏换用无描边高对比配色（深色 `#313E50` 白字，浅色 `#DCE4F0` 深字 `#141C26`）；相册操作页新增「置顶 / 取消置顶」（不受受保护目录限制，后置顶优先，双列行优先顺序 `1 2 / 3 4 / 5 6`），置顶卡片右上角显示强调色小圆点，重命名/删除时同步迁移置顶记录；设置页「外观」分类下新增「排序方式」入口，单层弹窗内提供两个点按即循环切换的 6 态控件（修改时间↓/↑、名称或文件名↑/↓、大小↓/↑），统一应用于主页/选册/选择器及普通看图，漫画模式始终按文件名自然排序。
 
 ## [0.2.0] - 2026-12-30
 
