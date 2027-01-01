@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: Existing Git tag and draft release tag (for example 0.2.2-Beta)
+        description: Existing Git tag and draft release tag (for example 0.2.2)
         required: true
         type: string
       release_title:
-        description: Release title (for example MiniPic v0.2.2-Beta)
+        description: Release title (for example MiniPic v0.2.2)
         required: true
         type: string
       source_run_id:

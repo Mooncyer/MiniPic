@@ -1,6 +1,6 @@
 # MiniPic 技术说明
 
-> 当前版本为 `0.2.2-Beta`（`versionCode 26`）。
+> 当前版本为 `0.2.2`（`versionCode 26`）。
 > Android 工程位于 `android/`。
 
 ## 技术基线
@@ -12,16 +12,16 @@
 | AGP / Gradle | `9.5.3` / `9.9.4`（已固定 `distributionSha256Sum`） |
 | compileSdk / targetSdk / minSdk | 36 / 35 / 23 |
 | 主要设备 | OPPO Watch OWW211，Android 11，378×496 |
-| UI | Android 原生 View、MiniUI `0.2.3-Beta`、自研 `AlbumGridView` & `ExifOrientation`（零 `androidx.*` 运行时依赖） |
+| UI | Android 原生 View、MiniUI `0.2.3`、自研 `AlbumGridView` & `ExifOrientation`（零 `androidx.*` 运行时依赖） |
 | 打包 | 单一 APK（如无必要，不再提供 ABI 分包；APK 文件命名应形如 `MiniPic-v0.2.0.apk`（无分包）或 `MiniPic-v0.2.0-armeabi-v7a.apk`（如有分包）） |
 
 ## MiniUI 依赖
 
-- [MiniUI 0.2.3-Beta Maven 发布包](../../android/gradle/miniui-0.2.3-Beta-maven.zip) 来自 `Mooncyer/MiniUI`，SHA-256 为 `52186dd0c27c5a33afbd87ff5b6d5c8ee8aa96b98e7f6e61c7fe83c03fc8cb0c`。
+- [MiniUI 0.2.3 Maven 发布包](../../android/gradle/miniui-0.2.3-maven.zip) 来自 `Mooncyer/MiniUI`，SHA-256 为 `ba388bf87089c426a8b8ddbb9d4ca3878e6ad51fbd15079a5d1c9f943d596279`。
 - `android/build.gradle` 在解压前流式校验该 SHA-256；校验失败直接中止构建，并仅从该本地仓库解析 `mini.ui`。
 - 非 `app_name` 字符串集中存放在 `android/app/src/strings/values(-zh)/strings.xml` 作为单一真源，由 Gradle `packStrings` 任务编译为 DEFLATE 压缩的 `assets/s.bin` 与 `S.kt`，经 `Str.kt` 按语言读取（`en` 默认，`zh` 覆写）。
 - `ExifOrientation.kt` 替代 `androidx.exifinterface`（支持 JPEG APP1 / PNG `eXIf` / WebP `EXIF`）；`AlbumGridView.kt` 替代 `androidx.recyclerview`。
-- `0.2.2-Beta` 迁入 `MiniSwipeBackLayout`、`MiniBackDispatcher`、`MiniHomeExit.finishWithoutTransition(this, removeTask = true)`、`MiniWindowBars`、`MiniDialogHost`、`MiniDialogSwipe`、`MiniScrollState`、`MiniThemeHelper`（`wrapLocaleContext` / `wrapWidgetContext`）、`MiniMotionSwitchRow`、`MiniHaptics` 与 `MiniUiWindowTranslucent`/`Light` 透明主题，移除仓库内重复的 `MotionSwitchRow.kt` 与 `GestureFrameLayout.kt`。
+- `0.2.2` 迁入 `MiniSwipeBackLayout`、`MiniBackDispatcher`、`MiniHomeExit.finishWithoutTransition(this, removeTask = true)`、`MiniWindowBars`、`MiniDialogHost`、`MiniDialogSwipe`、`MiniScrollState`、`MiniThemeHelper`（`wrapLocaleContext` / `wrapWidgetContext`）、`MiniMotionSwitchRow`、`MiniHaptics` 与 `MiniUiWindowTranslucent`/`Light` 透明主题，移除仓库内重复的 `MotionSwitchRow.kt` 与 `GestureFrameLayout.kt`。
 - 执行 `./gradlew -PminiPicIsolatedDebug=true assembleDebug connectedDebugAndroidTest` 可使用隔离包 `mini.pic.uitest` 运行回归，避免触碰正式数据。
 
 ## 存储与外部删除分类

@@ -39,7 +39,7 @@
     <string name="crown_mode_rotary_short">Rotary</string>
     <string name="crown_summary">%1$s · %2$d%%</string>
     <string name="about_version_code">Version %1$s (%2$d)</string>
-    <string name="about_framework">Framework: MiniUI 0.2.3-Beta</string>
+    <string name="about_framework">Framework: MiniUI 0.2.3</string>
     <string name="about_package">Package: %1$s</string>
     <string name="about_license">License: AGPL-3.0-only</string>
     <string name="about_privacy">Zero network · Zero ads · Zero telemetry</string>

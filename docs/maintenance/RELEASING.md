@@ -1,6 +1,6 @@
 # MiniPic 发布与签名流程
 
-当前发布目标为 **0.2.2-Beta（versionCode 26，分支 `0.2.2-Beta`）**。下方旧版本的产物及覆盖安装记录仅作历史参考。
+当前发布目标为 **0.2.2（versionCode 26，分支 `0.2.2`）**。下方旧版本的产物及覆盖安装记录仅作历史参考。
 
 ## 打包与命名规范
 
@@ -65,7 +65,7 @@ cd android
   android/app/build/outputs/apk/release/app-release.apk
 ```
 
-确认 `applicationId` 为 `mini.pic`、`versionCode` 为 `26`、`versionName` 为 `0.2.2-Beta`，并核对发布证书 SHA-256（证书指纹仅在受保护的发布记录中比对，不写入仓库文档）。
+确认 `applicationId` 为 `mini.pic`、`versionCode` 为 `26`、`versionName` 为 `0.2.2`，并核对发布证书 SHA-256（证书指纹仅在受保护的发布记录中比对，不写入仓库文档）。
 
 ## 密钥维护
 
@@ -75,7 +75,7 @@ cd android
 
 ## GitHub Release 清单
 
-发布 GitHub Release（如 `0.2.2-Beta`）时附加以下文件（如无必要，不再提供 ABI 分包；APK 文件命名应形如 `MiniPic-v0.2.0.apk`（无分包）或 `MiniPic-v0.2.0-armeabi-v7a.apk`（如有分包））：
+发布 GitHub Release（如 `0.2.2`）时附加以下文件（如无必要，不再提供 ABI 分包；APK 文件命名应形如 `MiniPic-v0.2.0.apk`（无分包）或 `MiniPic-v0.2.0-armeabi-v7a.apk`（如有分包））：
 
 - `MiniPic-v<version>.apk`（若未来确有必要启用分包，则形如 `MiniPic-v<version>-armeabi-v7a.apk`）
 - `SHA256SUMS.txt`
