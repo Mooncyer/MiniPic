@@ -25,8 +25,16 @@ internal fun validAlbumFolderName(name: String): Boolean =
     name.isNotBlank() && name != "." && name != ".." &&
         name.none { it.code < 32 || it in "\\/:*?\"<>|" }
 
-internal fun hasHiddenPathComponent(path: String): Boolean =
-    path.split('/').any { it.startsWith('.') }
+internal fun hasHiddenPathComponent(path: String): Boolean {
+    var start = 0
+    while (start < path.length) {
+        if (path[start] == '.') return true
+        val slash = path.indexOf('/', start)
+        if (slash < 0) return false
+        start = slash + 1
+    }
+    return false
+}
 
 /** Protect Android system trees and top-level shared collections from album edits/deletion. */
 internal fun isProtectedAlbumRelativePath(relative: String): Boolean {

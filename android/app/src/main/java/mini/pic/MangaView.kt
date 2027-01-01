@@ -82,9 +82,9 @@ interface ViewerSurface {
     fun zoomBy(delta: Float)
 }
 
-data class MangaPageMetrics(val width: Int, val height: Int)
+class MangaPageMetrics(val width: Int, val height: Int)
 
-data class MangaZoomState(val zoom: Float, val panX: Float, val contentOffset: Float)
+class MangaZoomState(val zoom: Float, val panX: Float, val contentOffset: Float)
 
 internal fun mangaZoomState(
     state: MangaZoomState,
@@ -97,7 +97,7 @@ internal fun mangaZoomState(
 ): MangaZoomState {
     val boundedZoom = targetZoom.coerceIn(.5f, 4f)
     val factor = boundedZoom / state.zoom
-    if (!factor.isFinite() || factor <= 0f) return state.copy(zoom = boundedZoom)
+    if (!factor.isFinite() || factor <= 0f) return MangaZoomState(boundedZoom, state.panX, state.contentOffset)
     val contentX = (anchorX - viewportWidth / 2f - state.panX) / state.zoom + viewportWidth / 2f
     val contentY = (anchorY + state.contentOffset) / state.zoom
     return MangaZoomState(
@@ -177,7 +177,7 @@ class MangaView(
             paint.color = Color.WHITE
             paint.textSize = 16f * resources.displayMetrics.density
             paint.textAlign = Paint.Align.CENTER
-            canvas.drawText(context.getString(R.string.loading_manga), width / 2f, height / 2f, paint)
+            canvas.drawText(context.s(S.LOADING_MANGA), width / 2f, height / 2f, paint)
             paint.textAlign = Paint.Align.LEFT
             return
         }

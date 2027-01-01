@@ -19,20 +19,38 @@ internal fun photoVisibilityName(name: String, hide: Boolean): String? {
 
 internal enum class PhotoVisibilityResult { DONE, CONFLICT, FAILED }
 
-internal data class PhotoVisibilityChange(
+internal class PhotoVisibilityChange(
     val result: PhotoVisibilityResult,
     val photo: Pic? = null,
     val keepEmptyAlbum: Boolean = false,
 )
 
 internal class PhotoVisibilityFiles(private val storage: File) {
-    data class Target internal constructor(val source: File, val destination: File)
+    class Target internal constructor(val source: File, val destination: File) {
+        override fun equals(other: Any?): Boolean =
+            other is Target && source == other.source && destination == other.destination
+
+        override fun hashCode(): Int = 31 * source.hashCode() + destination.hashCode()
+    }
+
+    private fun hasDotSegment(path: String): Boolean {
+        var start = 0
+        while (start <= path.length) {
+            val slash = path.indexOf('/', start).let { if (it < 0) path.length else it }
+            val len = slash - start
+            if ((len == 1 && path[start] == '.') || (len == 2 && path[start] == '.' && path[start + 1] == '.')) {
+                return true
+            }
+            if (slash == path.length) break
+            start = slash + 1
+        }
+        return false
+    }
 
     // Lexical only: eligibility checks on the action page must not touch the filesystem.
     fun target(path: String, hide: Boolean): Target? {
         val source = File(path)
-        if (!source.isAbsolute || !underStorage(source) ||
-            source.path.split('/').any { it == "." || it == ".." }) return null
+        if (!source.isAbsolute || !underStorage(source) || hasDotSegment(source.path)) return null
         val parent = source.parentFile ?: return null
         val destination = File(parent, photoVisibilityName(source.name, hide) ?: return null)
         return Target(source, destination)
@@ -41,8 +59,7 @@ internal class PhotoVisibilityFiles(private val storage: File) {
     // Lexical only: builds a validated same-directory rename target for a photo.
     fun renameTarget(path: String, newName: String): Target? {
         val source = File(path)
-        if (!source.isAbsolute || !underStorage(source) ||
-            source.path.split('/').any { it == "." || it == ".." }) return null
+        if (!source.isAbsolute || !underStorage(source) || hasDotSegment(source.path)) return null
         val parent = source.parentFile ?: return null
         val validated = validPhotoRenameName(source.name, newName) ?: return null
         return Target(source, File(parent, validated))
@@ -76,7 +93,8 @@ internal class PhotoVisibilityFiles(private val storage: File) {
 
     private fun changeChecked(target: Target): PhotoVisibilityChange {
         val failure = PhotoVisibilityChange(PhotoVisibilityResult.FAILED)
-        val (source, destination) = target
+        val source = target.source
+        val destination = target.destination
         val root = storage.canonicalFile
         val lexicalRoot = if (source.path.startsWith(storage.absolutePath + "/")) storage.absoluteFile else File("/sdcard")
         val relative = source.path.removePrefix(lexicalRoot.path + "/")
@@ -112,10 +130,10 @@ internal class PhotoVisibilityFiles(private val storage: File) {
             val photo = Pic(galleryPath.path, galleryFolder.path, directDestination.lastModified(), before.st_size)
             return PhotoVisibilityChange(PhotoVisibilityResult.DONE, photo, keepEmptyAlbum)
         } finally {
-            if (!renamed && reserved != null) runCatching {
+            if (!renamed && reserved != null) try {
                 if (sameEntry(reserved, Os.lstat(directDestination.path))) directDestination.delete()
-            }
-            runCatching { Os.close(reservation) }
+            } catch (_: Exception) {}
+            try { Os.close(reservation) } catch (_: Exception) {}
         }
     }
 

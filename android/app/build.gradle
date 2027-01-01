@@ -60,24 +60,130 @@ android {
         release {
             minifyEnabled true
             shrinkResources true
+            vcsInfo { include = false }
             if (hasReleaseSigning) signingConfig signingConfigs.release
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
+    packaging {
+        resources {
+            excludes += [
+                'kotlin/**',
+                'DebugProbesKt.bin',
+                'META-INF/*.kotlin_module',
+                'META-INF/*.version',
+                'META-INF/version-control-info.textproto',
+                'META-INF/com/**',
+            ]
+        }
+    }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
-    splits { abi { enable true; reset(); include 'armeabi-v7a','arm64-v8a'; universalApk true } }
 }
+
+def stringsSrcDir = file('src/strings')
+def genStringsDir = layout.buildDirectory.dir('generated/strings')
+def genStringsAssetsDir = genStringsDir.map { it.dir('assets') }
+def genStringsKotlinDir = genStringsDir.map { it.dir('kotlin') }
+
+def packStrings = tasks.register('packStrings') {
+    inputs.dir(stringsSrcDir)
+    outputs.dir(genStringsDir)
+    doLast {
+        def unescape = { String s ->
+            def sb = new StringBuilder(s.length())
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i)
+                if (c == ('\\' as char) && i + 1 < s.length()) {
+                    char n = s.charAt(++i)
+                    switch (n) {
+                        case 'n': sb.append('\n'); break
+                        case 't': sb.append('\t'); break
+                        case 'r': sb.append('\r'); break
+                        case '\'': sb.append('\''); break
+                        case '"': sb.append('"'); break
+                        case '\\': sb.append('\\'); break
+                        default: sb.append(n); break
+                    }
+                } else {
+                    sb.append(c)
+                }
+            }
+            sb.toString()
+        }
+        def ktLit = { String s ->
+            '"' + s.replace('\\', '\\\\')
+                .replace('"', '\\"')
+                .replace('\n', '\\n')
+                .replace('\r', '\\r')
+                .replace('\t', '\\t')
+                .replace('$', '\\$') + '"'
+        }
+        def parser = new groovy.xml.XmlSlurper(false, false)
+        def enDoc = parser.parse(new File(stringsSrcDir, 'values/strings.xml'))
+        def zhDoc = parser.parse(new File(stringsSrcDir, 'values-zh/strings.xml'))
+        def zhMap = [:]
+        zhDoc.string.each { node ->
+            zhMap[node.@name.toString()] = unescape(node.text())
+        }
+        def indexed = []
+        def consts = []
+        enDoc.string.each { node ->
+            def name = node.@name.toString()
+            def val = unescape(node.text())
+            if (node.@translatable.toString() == 'false') {
+                consts << [name: name, value: val]
+            } else {
+                indexed << [name: name, en: val, zh: zhMap.containsKey(name) ? zhMap[name] : '']
+            }
+        }
+        def assetsOut = genStringsAssetsDir.get().asFile
+        assetsOut.mkdirs()
+        new DataOutputStream(new FileOutputStream(new File(assetsOut, 's.bin'))).withCloseable { dos ->
+            dos.writeShort(indexed.size())
+            indexed.each { entry ->
+                byte[] b = entry.en.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                dos.writeShort(b.length)
+                dos.write(b)
+            }
+            indexed.each { entry ->
+                String zhVal = (entry.zh == null || entry.zh == entry.en) ? '' : entry.zh
+                byte[] b = zhVal.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                dos.writeShort(b.length)
+                if (b.length > 0) dos.write(b)
+            }
+        }
+        def ktDir = new File(genStringsKotlinDir.get().asFile, 'mini/pic')
+        ktDir.mkdirs()
+        def sb = new StringBuilder()
+        sb.append('package mini.pic\n\ninternal object S {\n')
+        consts.each { c ->
+            sb.append("    const val ${c.name.toUpperCase(Locale.ROOT)} = ${ktLit(c.value)}\n")
+        }
+        indexed.eachWithIndex { entry, idx ->
+            sb.append("    const val ${entry.name.toUpperCase(Locale.ROOT)} = ${idx}\n")
+        }
+        sb.append('}\n')
+        new File(ktDir, 'S.kt').setText(sb.toString(), 'UTF-8')
+    }
+}
+
+android.sourceSets.main.assets.srcDir(genStringsAssetsDir.get().asFile)
+android.sourceSets.main.kotlin.srcDir(genStringsKotlinDir.get().asFile)
+tasks.named('preBuild').configure { dependsOn(packStrings) }
 
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+        freeCompilerArgs.addAll(
+            '-Xno-call-assertions',
+            '-Xno-param-assertions',
+            '-Xno-receiver-assertions',
+        )
     }
 }
 
 dependencies {
-    implementation 'mini.ui:miniui-view:0.2.2-Beta'
-    implementation 'androidx.recyclerview:recyclerview:1.4.0'
-    implementation 'androidx.exifinterface:exifinterface:1.4.2'
+    implementation 'mini.ui:miniui-view:0.2.3-Beta'
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test:runner:1.7.0'
     androidTestImplementation 'androidx.test.ext:junit:1.3.0'

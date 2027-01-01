@@ -1,6 +1,6 @@
 package mini.pic
 
-internal data class AlbumMutationResult(
+internal class AlbumMutationResult(
     val snapshot: LinkedHashMap<String, MutableList<Pic>>,
     val staleCoverPaths: Set<String>,
 )

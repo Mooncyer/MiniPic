@@ -614,7 +614,7 @@ class ViewerRegressionTest {
             assertSame(settings, main { (field("stableRoot") as android.view.ViewGroup).getChildAt(0) })
             main { activity.onBackPressed() }
             await { field("page") == Page.ALBUMS }
-            assertNotNull(main { field("albumGrid") as? androidx.recyclerview.widget.RecyclerView })
+            assertNotNull(main { field("albumGrid") as? AlbumGridView<*, *> })
         }
     }
 
@@ -639,7 +639,7 @@ class ViewerRegressionTest {
         }
         await { field("page") == Page.ALBUMS && field("animating") == false && root.childCount == 1 && root.getChildAt(0).translationX == 0f }
         assertNull(main { field("cachedAlbumsPage") })
-        assertNotNull(main { field("albumGrid") as? androidx.recyclerview.widget.RecyclerView })
+        assertNotNull(main { field("albumGrid") as? AlbumGridView<*, *> })
     }
 
     @Test fun settingsSystemBackInvalidatesTheOldEdgeGesture() {
@@ -782,11 +782,9 @@ class ViewerRegressionTest {
             invoke("showAlbums")
         }
         await {
-            val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
-            val manager = grid.layoutManager as androidx.recyclerview.widget.GridLayoutManager
-            grid.width > 0 && grid.adapter?.itemCount == 1 &&
-                manager.spanSizeLookup.getSpanSize(0) == manager.spanCount &&
-                findView(grid) { it is android.widget.TextView && it.text == activity.getString(R.string.no_home_albums) } != null
+            val grid = field("albumGrid") as AlbumGridView<*, *>
+            grid.width > 0 && grid.itemCount == 1 && grid.isEmpty &&
+                findView(grid) { it is android.widget.TextView && it.text == activity.s(S.NO_HOME_ALBUMS) } != null
         }
     }
 
@@ -903,23 +901,17 @@ class ViewerRegressionTest {
         await { field("page") == Page.ALBUMS && field("animating") == false }
         main {
             assertFalse(field("albumsSelectionDirty") as Boolean)
-            val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
-            assertEquals(1, grid.adapter?.itemCount)
-            assertTrue((grid.adapter as? Any) != null)
+            val grid = field("albumGrid") as AlbumGridView<*, *>
+            assertEquals(1, grid.itemCount)
         }
     }
 
     @Test fun albumGridItemAnimatorUsesMotionTokens() {
         main { invoke("showAlbums") }
         main {
-            val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
-            val animator = grid.itemAnimator
-            assertTrue(animator is AlbumItemAnimator)
+            val grid = field("albumGrid") as AlbumGridView<*, *>
             val expected = mini.ui.MiniTokens.Dark.motion.stateFadeMs.toLong()
-            assertEquals(expected, animator!!.addDuration)
-            assertEquals(expected, animator.removeDuration)
-            assertEquals(expected, animator.moveDuration)
-            assertEquals(expected, animator.changeDuration)
+            assertEquals(expected, grid.itemDurationMs)
         }
     }
 
@@ -949,14 +941,13 @@ class ViewerRegressionTest {
         assumeTrue(!config.isScreenRound && config.fontScale <= 1.3f && config.screenWidthDp >= 184)
         fun assertTwoColumns() {
             await {
-                val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
-                grid.findViewHolderForAdapterPosition(0)?.itemView?.isLaidOut == true &&
-                    grid.findViewHolderForAdapterPosition(1)?.itemView?.isLaidOut == true
+                val grid = field("albumGrid") as AlbumGridView<*, *>
+                grid.itemViewAt(0)?.isLaidOut == true && grid.itemViewAt(1)?.isLaidOut == true
             }
             main {
-                val grid = field("albumGrid") as androidx.recyclerview.widget.RecyclerView
-                val first = grid.findViewHolderForAdapterPosition(0)!!.itemView
-                val second = grid.findViewHolderForAdapterPosition(1)!!.itemView
+                val grid = field("albumGrid") as AlbumGridView<*, *>
+                val first = grid.itemViewAt(0)!!
+                val second = grid.itemViewAt(1)!!
                 assertEquals("Cards must start on the same row", first.top, second.top)
                 assertTrue("Cards must occupy distinct columns",
                     first.right <= second.left || second.right <= first.left)
@@ -992,9 +983,9 @@ class ViewerRegressionTest {
         fun openAction(res: Int) {
             main { invoke("animateSlideToActions") }
             fun button() = findView(field("stableRoot") as View) {
-                it is android.widget.TextView && it.text == activity.getString(res)
+                it is android.widget.TextView && it.text == activity.s(res)
             }
-            assertTrue("Photo action not available: ${activity.getString(res)}", waitUntil(5000) {
+            assertTrue("Photo action not available: ${activity.s(res)}", waitUntil(5000) {
                 field("page") == Page.ACTIONS && field("animating") == false && button() != null
             })
             main { assertTrue(button()!!.performClick()) }
@@ -1012,7 +1003,7 @@ class ViewerRegressionTest {
                 show(initial, initial.indexOfFirst { it.path == original.path })
             }
             awaitImage(initial.indexOfFirst { it.path == original.path }, initial)
-            openAction(R.string.photo_hide)
+            openAction(S.PHOTO_HIDE)
             assertTrue("Hidden file not created", waitUntil(7000) { hidden.exists() && !original.exists() })
             awaitImage(0, initial.filter { it.path == other.path })
             assertArrayEquals(expected, hidden.readBytes())
@@ -1023,7 +1014,7 @@ class ViewerRegressionTest {
             val hiddenIndex = withHidden.indexOfFirst { it.path == hidden.path }
             main { show(withHidden, hiddenIndex) }
             awaitImage(hiddenIndex, withHidden)
-            openAction(R.string.photo_publish)
+            openAction(S.PHOTO_PUBLISH)
             assertTrue("Published file not created", waitUntil(7000) { original.exists() && !hidden.exists() })
             val published = withHidden.map { if (it.path == hidden.path) it.copy(path = original.path) else it }
             awaitImage(hiddenIndex, published)
@@ -1045,7 +1036,7 @@ class ViewerRegressionTest {
         val moved = File(File(storage, "Pictures"), renamed.name)
         val covers = target.getSharedPreferences("covers", 0)
         fun button(res: Int): View? = findView(field("stableRoot") as View) {
-            it is android.widget.TextView && it.text == activity.getString(res)
+            it is android.widget.TextView && it.text == activity.s(res)
         }
         fun open(folder: File) {
             assertTrue("Album card missing: ${folder.name}; directory exists=${folder.isDirectory}",
@@ -1056,7 +1047,7 @@ class ViewerRegressionTest {
         }
         fun press(res: Int) = main { assertTrue(button(res)!!.performClick()) }
         fun dialogButton(res: Int) {
-            val label = activity.getString(res)
+            val label = activity.s(res)
             val deadline = SystemClock.uptimeMillis() + 5000L
             while (SystemClock.uptimeMillis() < deadline) {
                 val match = ins.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)
@@ -1084,11 +1075,11 @@ class ViewerRegressionTest {
             }
             open(original)
             main {
-                assertNotNull(button(R.string.album_hide))
-                assertNotNull(button(R.string.album_reset_cover))
-                assertNotNull(button(R.string.album_move_pictures))
+                assertNotNull(button(S.ALBUM_HIDE))
+                assertNotNull(button(S.ALBUM_RESET_COVER))
+                assertNotNull(button(S.ALBUM_MOVE_PICTURES))
             }
-            press(R.string.album_rename)
+            press(S.ALBUM_RENAME)
             val typeDeadline = SystemClock.uptimeMillis() + 5000L
             var textSet = false
             while (!textSet && SystemClock.uptimeMillis() < typeDeadline) {
@@ -1107,7 +1098,7 @@ class ViewerRegressionTest {
                 if (!textSet) SystemClock.sleep(50L)
             }
             assertTrue("Rename input not found", textSet)
-            dialogButton(R.string.album_rename)
+            dialogButton(S.ALBUM_RENAME)
             try {
                 open(renamed)
             } catch (failure: AssertionError) {
@@ -1116,30 +1107,30 @@ class ViewerRegressionTest {
             }
             assertFalse(original.exists())
             assertEquals(File(renamed, oldPhoto.name).path, covers.getString(renamed.path, null))
-            press(R.string.album_hide)
+            press(S.ALBUM_HIDE)
             open(hidden)
-            main { assertNotNull(button(R.string.album_publish)); assertNull(button(R.string.album_hide)) }
-            press(R.string.album_publish)
+            main { assertNotNull(button(S.ALBUM_PUBLISH)); assertNull(button(S.ALBUM_HIDE)) }
+            press(S.ALBUM_PUBLISH)
             open(renamed)
-            press(R.string.album_move_pictures)
+            press(S.ALBUM_MOVE_PICTURES)
             open(moved)
-            main { assertNull(button(R.string.album_move_pictures)) }
+            main { assertNull(button(S.ALBUM_MOVE_PICTURES)) }
             assertEquals(File(moved, oldPhoto.name).path, covers.getString(moved.path, null))
             assertEquals("keep me", File(moved, "nested/payload.bin").readText())
-            press(R.string.album_reset_cover)
+            press(S.ALBUM_RESET_COVER)
             open(moved)
             main {
-                assertNull(button(R.string.album_reset_cover))
+                assertNull(button(S.ALBUM_RESET_COVER))
                 val photos = activityAlbums().getValue(moved.path)
                 val coverPath = MainActivity::class.java
                     .getDeclaredMethod("coverPath", String::class.java, List::class.java).apply { isAccessible = true }
                 assertEquals(File(moved, latest.name).path, coverPath.invoke(activity, moved.path, photos))
             }
-            press(R.string.action_delete)
-            dialogButton(R.string.cancel)
+            press(S.ACTION_DELETE)
+            dialogButton(S.CANCEL)
             assertTrue(moved.isDirectory)
-            press(R.string.action_delete)
-            dialogButton(R.string.action_delete)
+            press(S.ACTION_DELETE)
+            dialogButton(S.ACTION_DELETE)
             await { field("page") == Page.ALBUMS && !activityAlbums().containsKey(moved.path) }
             assertFalse(moved.exists())
             assertEquals("[]", prefs.getString("home_sel", null))
@@ -1164,7 +1155,7 @@ class ViewerRegressionTest {
         albums.remove(destination)
         val empty = invoke("buildAlbumPickerPage") as View
         assertNotNull(findView(empty) {
-            it is android.widget.TextView && it.text == activity.getString(R.string.no_destination_albums)
+            it is android.widget.TextView && it.text == activity.s(S.NO_DESTINATION_ALBUMS)
         })
     }
 
@@ -1174,7 +1165,7 @@ class ViewerRegressionTest {
     @Test fun albumsTitleFinishesOwnActivity() {
         main { invoke("showAlbums") }
         val title = findView(main { field("stableRoot") as View }) {
-            it.contentDescription == activity.getString(R.string.albums_exit_description)
+            it.contentDescription == activity.s(S.ALBUMS_EXIT_DESCRIPTION)
         }
         assertNotNull(title)
         main { title!!.performClick() }
@@ -1184,7 +1175,7 @@ class ViewerRegressionTest {
     @Test fun homeSettingsButtonOpensSettingsWithoutExiting() {
         main { invoke("showAlbums") }
         val settingsButton = findView(main { field("stableRoot") as View }) {
-            it.contentDescription == activity.getString(R.string.settings)
+            it.contentDescription == activity.s(S.SETTINGS)
         }
         assertNotNull(settingsButton)
         main { assertTrue(settingsButton!!.performClick()) }
@@ -1582,7 +1573,7 @@ class ViewerRegressionTest {
             val buildAlbumActions = MainActivity::class.java.getDeclaredMethod("buildAlbumActionsPage", String::class.java)
                 .apply { isAccessible = true }
             val pageA = buildAlbumActions.invoke(activity, a) as View
-            findView(pageA) { it is android.widget.Button && it.text == activity.getString(R.string.album_pin) }!!
+            findView(pageA) { it is android.widget.Button && it.text == activity.s(S.ALBUM_PIN) }!!
                 .performClick()
         }
         await { field("page") == Page.ALBUMS && field("animating") == false }
@@ -1590,7 +1581,7 @@ class ViewerRegressionTest {
             val buildAlbumActions = MainActivity::class.java.getDeclaredMethod("buildAlbumActionsPage", String::class.java)
                 .apply { isAccessible = true }
             val pageC = buildAlbumActions.invoke(activity, c) as View
-            findView(pageC) { it is android.widget.Button && it.text == activity.getString(R.string.album_pin) }!!
+            findView(pageC) { it is android.widget.Button && it.text == activity.s(S.ALBUM_PIN) }!!
                 .performClick()
         }
         await { field("page") == Page.ALBUMS && field("animating") == false }
@@ -1601,7 +1592,7 @@ class ViewerRegressionTest {
             val buildAlbumActions = MainActivity::class.java.getDeclaredMethod("buildAlbumActionsPage", String::class.java)
                 .apply { isAccessible = true }
             val pageC = buildAlbumActions.invoke(activity, c) as View
-            findView(pageC) { it is android.widget.Button && it.text == activity.getString(R.string.album_unpin) }!!
+            findView(pageC) { it is android.widget.Button && it.text == activity.s(S.ALBUM_UNPIN) }!!
                 .performClick()
         }
         await { field("page") == Page.ALBUMS && field("animating") == false }
@@ -1626,7 +1617,7 @@ class ViewerRegressionTest {
             collectButtons(root)
             assertEquals(2, buttons.size)
             val albumBtn = buttons.first {
-                it.text.toString().startsWith(activity.getString(R.string.sort_albums_label, ""))
+                it.text.toString().startsWith(activity.s(S.SORT_ALBUMS_LABEL, ""))
             }
             albumBtn.performClick() // MODIFIED_DESC -> MODIFIED_ASC
             assertEquals(SortMode.MODIFIED_ASC.prefValue, prefs.getString("albumSort", null))

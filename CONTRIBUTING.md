@@ -30,7 +30,7 @@ cd android
 ./gradlew connectedDebugAndroidTest
 ```
 
-Release 签名配置必须放在仓库外，流程见 [`docs/maintenance/RELEASING.md`](docs/maintenance/RELEASING.md)。不要提交 keystore、密码、`local.properties` 或构建输出。
+Release 签名配置必须放在仓库外，打包与命名规范（如无必要，不再提供 ABI 分包；APK 文件命名应形如 `MiniPic-v0.2.0.apk`（无分包）或 `MiniPic-v0.2.0-armeabi-v7a.apk`（如有分包））见 [`docs/maintenance/RELEASING.md`](docs/maintenance/RELEASING.md)。不要提交 keystore、密码、`local.properties` 或构建输出。
 
 ## 提交变更
 

@@ -22,9 +22,6 @@ import android.text.TextUtils
 import android.util.LruCache
 import android.view.*
 import android.widget.*
-import androidx.recyclerview.widget.DiffUtil
-import androidx.recyclerview.widget.GridLayoutManager
-import androidx.recyclerview.widget.RecyclerView
 import mini.ui.CrownDispatcher
 import mini.ui.CrownMode
 import mini.ui.MiniAction
@@ -91,10 +88,10 @@ enum class Page {
 }
 
 class MainActivity : Activity() {
-    private enum class PhotoAction(val labelRes: Int) {
-        COPY(R.string.action_copy), MOVE(R.string.action_move), RENAME(R.string.action_rename),
-        DELETE(R.string.action_delete), ROTATE(R.string.action_rotate), SET_COVER(R.string.action_set_cover),
-        HIDE(R.string.photo_hide), PUBLISH(R.string.photo_publish)
+    private enum class PhotoAction(val labelId: Int) {
+        COPY(S.ACTION_COPY), MOVE(S.ACTION_MOVE), RENAME(S.ACTION_RENAME),
+        DELETE(S.ACTION_DELETE), ROTATE(S.ACTION_ROTATE), SET_COVER(S.ACTION_SET_COVER),
+        HIDE(S.PHOTO_HIDE), PUBLISH(S.PHOTO_PUBLISH)
     }
 
     private enum class FileOpResult { COPIED, MOVED, SOURCE_DELETE_FAILED, FAILED }
@@ -102,26 +99,14 @@ class MainActivity : Activity() {
     // ── stable page container ──────────────────────────────────────────
     private lateinit var stableRoot: MiniSwipeBackLayout
     private val dialogHost = MiniDialogHost { syncCrownTarget() }
-    private val backDispatcher by lazy {
-        MiniBackDispatcher(
-            activity = this,
-            onBackInvoked = { onBackPressed() },
-        )
-    }
+    private lateinit var backDispatcher: MiniBackDispatcher
     private var pendingDeletePic: Pic? = null
     private val deleteConsentRequestCode = 44
 
-    private val storageRoot: File by lazy { Environment.getExternalStorageDirectory() }
-    private val mediaOps by lazy { MediaOperations(this, storageRoot) }
-    private val galleryCache by lazy { GalleryCache(filesDir, storageRoot) }
-    private val decoderHelper by lazy {
-        ImageDecoderHelper(
-            resources = resources,
-            openImageStream = mediaOps::openImageStream,
-            contentResolver = contentResolver,
-            onMemoryPressure = { coverCache.evictAll() },
-        )
-    }
+    private lateinit var storageRoot: File
+    private lateinit var mediaOps: MediaOperations
+    private lateinit var galleryCache: GalleryCache
+    private lateinit var decoderHelper: ImageDecoderHelper
 
     private val io = Executors.newSingleThreadExecutor()
     private val fileIo get() = AppExecutors.fileIo
@@ -159,8 +144,7 @@ class MainActivity : Activity() {
         }
     private var previousPage = Page.ALBUMS
     private var selectAlbumsFrom = Page.SETTINGS
-    private var albumGrid: RecyclerView? = null
-    private var albumAdapter: AlbumAdapter? = null
+    private var albumGrid: AlbumGridView<AlbumEntry, AlbumHolder>? = null
     private var settingsScroll: ScrollView? = null
     private var actionsScroll: ScrollView? = null
     private var pickerScroll: ScrollView? = null
@@ -175,15 +159,15 @@ class MainActivity : Activity() {
     private var scanning = false
     private var animating = false
     private var pendingFileOp: PhotoAction? = null
-    private val albumFolders by lazy { AlbumFolders(storageRoot) }
-    private val photoVisibilityFiles by lazy { PhotoVisibilityFiles(storageRoot) }
+    private lateinit var albumFolders: AlbumFolders
+    private lateinit var photoVisibilityFiles: PhotoVisibilityFiles
     private var albumActionFolder: String? = null
     private var albumEditInProgress = false
     private var photoVisibilityInProgress = false
     private var photoFileOpInProgress = false
-    private val coverPrefs by lazy { getSharedPreferences("covers", MODE_PRIVATE) }
-    private val mangaProgressPrefs by lazy { getSharedPreferences("manga_progress", MODE_PRIVATE) }
-    private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+    private lateinit var coverPrefs: SharedPreferences
+    private lateinit var mangaProgressPrefs: SharedPreferences
+    private lateinit var prefs: SharedPreferences
     private val isExternal get() = intent?.action == Intent.ACTION_VIEW && intent?.data != null
     private val mangaMode get() = prefs.getBoolean("mangaMode", false)
     private val motionEnabled get() = prefs.getBoolean("motionEnabled", true)
@@ -203,8 +187,8 @@ class MainActivity : Activity() {
     private val dark: Boolean
         get() = MiniThemeHelper.resolveDark(themeMode, resources.configuration)
     private val tokens get() = if (dark) MiniTokens.Dark else MiniTokens.Light
-    private val widgetContext: Context by lazy { MiniThemeHelper.wrapWidgetContext(this, dark) }
-    private val ui by lazy { MiniUi(widgetContext, tokens) }
+    private lateinit var widgetContext: Context
+    private lateinit var ui: MiniUi
     private val bg get() = tokens.colors.background
     private var cachedAlbumsPage: View? = null
     private var cachedSettingsPage: View? = null
@@ -230,7 +214,7 @@ class MainActivity : Activity() {
     private var edgeUnderlayForward = false
     private var pendingRestoreState: PendingRestore? = null
 
-    private data class PendingRestore(
+    private class PendingRestore(
         val page: Page,
         val previousPage: Page,
         val selectAlbumsFrom: Page,
@@ -356,7 +340,7 @@ class MainActivity : Activity() {
                 MiniThemeMode.LIGHT -> UiModeManager.MODE_NIGHT_NO
                 MiniThemeMode.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
             }
-            runCatching { manager?.setApplicationNightMode(nightMode) }
+            try { manager?.setApplicationNightMode(nightMode) } catch (_: Exception) {}
         }
     }
 
@@ -366,7 +350,7 @@ class MainActivity : Activity() {
     }
 
     private fun unregisterBackCallback() {
-        backDispatcher.unregister()
+        if (::backDispatcher.isInitialized) backDispatcher.unregister()
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -379,6 +363,21 @@ class MainActivity : Activity() {
     // ══════════════════════════════════════════════════════════════════
 
     override fun onCreate(state: Bundle?) {
+        prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        coverPrefs = getSharedPreferences("covers", MODE_PRIVATE)
+        mangaProgressPrefs = getSharedPreferences("manga_progress", MODE_PRIVATE)
+        storageRoot = Environment.getExternalStorageDirectory()
+        mediaOps = MediaOperations(this, storageRoot)
+        galleryCache = GalleryCache(filesDir, storageRoot)
+        decoderHelper = ImageDecoderHelper(
+            resources = resources,
+            openImageStream = mediaOps::openImageStream,
+            contentResolver = contentResolver,
+            onMemoryPressure = { coverCache.evictAll() },
+        )
+        albumFolders = AlbumFolders(storageRoot)
+        photoVisibilityFiles = PhotoVisibilityFiles(storageRoot)
+        backDispatcher = MiniBackDispatcher(activity = this, onBackInvoked = { onBackPressed() })
         val initialTheme = themeMode
         when (initialTheme) {
             MiniThemeMode.DARK -> setTheme(R.style.AppThemeDark)
@@ -387,6 +386,8 @@ class MainActivity : Activity() {
         }
         syncApplicationNightMode(initialTheme)
         super.onCreate(state)
+        widgetContext = MiniThemeHelper.wrapWidgetContext(this, dark)
+        ui = MiniUi(widgetContext, tokens)
 
         stableRoot = MiniSwipeBackLayout(this, tokens).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -671,13 +672,13 @@ class MainActivity : Activity() {
             arrayOf(readImagesPermission())
         }
         showMiniDialog(
-            title = R.string.gallery_permission_title,
-            message = R.string.gallery_permission_message,
+            title = S.GALLERY_PERMISSION_TITLE,
+            message = S.GALLERY_PERMISSION_MESSAGE,
             actions = listOf(
-                MiniAction(getString(R.string.browse_only), MiniButtonStyle.PRIMARY) {
+                MiniAction(s(S.BROWSE_ONLY), MiniButtonStyle.PRIMARY) {
                     requestPermissions(permissions, 9)
                 },
-                MiniAction(getString(R.string.not_now), MiniButtonStyle.SECONDARY, onClick = ::showPermissionHint),
+                MiniAction(s(S.NOT_NOW), MiniButtonStyle.SECONDARY, onClick = ::showPermissionHint),
             ),
             onCancel = ::showPermissionHint,
         )
@@ -685,8 +686,8 @@ class MainActivity : Activity() {
 
     private fun showPermissionHint() {
         permissionDenied = true
-        if (page == Page.ALBUMS && albums.isEmpty()) albumAdapter?.refreshEmptyStatusIfChanged()
-        toast(getString(R.string.gallery_permission_denied))
+        if (page == Page.ALBUMS && albums.isEmpty()) albumGrid?.refreshEmptyStatusIfChanged()
+        toast(s(S.GALLERY_PERMISSION_DENIED))
     }
 
     private var activityResumed = false
@@ -716,11 +717,11 @@ class MainActivity : Activity() {
                     pendingWriteAction?.also { pendingWriteAction = null; it() }
                 } else {
                     pendingWriteAction = null
-                    if (hadWriteRequest) toast(getString(R.string.write_permission_denied))
+                    if (hadWriteRequest) toast(s(S.WRITE_PERMISSION_DENIED))
                 }
             } else {
                 pendingWriteAction = null
-                if (hadWriteRequest) toast(getString(R.string.write_permission_denied))
+                if (hadWriteRequest) toast(s(S.WRITE_PERMISSION_DENIED))
                 else showPermissionHint()
             }
         }
@@ -777,7 +778,7 @@ class MainActivity : Activity() {
             photoFileOpInProgress = false
             if (resultCode == RESULT_OK && targetPic != null) {
                 val keepEmptyAlbum = targetPic.folder.isNotEmpty() && File(targetPic.folder, SIGNATURE).exists()
-                toast(getString(R.string.photo_deleted))
+                toast(s(S.PHOTO_DELETED))
                 if (isExternal) {
                     MiniHomeExit.finishWithoutTransition(this, removeTask = true)
                 } else {
@@ -788,7 +789,7 @@ class MainActivity : Activity() {
                     )
                 }
             } else if (resultCode != RESULT_OK) {
-                toast(getString(R.string.photo_delete_failed))
+                toast(s(S.PHOTO_DELETE_FAILED))
             }
         }
     }
@@ -803,7 +804,7 @@ class MainActivity : Activity() {
             pendingWriteAction?.also { pendingWriteAction = null; it() }
         } else if (code == 10) {
             pendingWriteAction = null
-            toast(getString(R.string.write_permission_denied))
+            toast(s(S.WRITE_PERMISSION_DENIED))
         }
     }
 
@@ -817,19 +818,17 @@ class MainActivity : Activity() {
             onGranted()
         } else if (Build.VERSION.SDK_INT >= 30) {
             pendingWriteAction = onGranted
-            val cmd = getString(R.string.storage_permission_adb_cmd)
+            val cmd = S.STORAGE_PERMISSION_ADB_CMD
             val dialog = ui.dialog(
-                title = getString(R.string.file_permission_title),
-                message = getString(R.string.file_permission_message),
+                title = s(S.FILE_PERMISSION_TITLE),
+                message = s(S.FILE_PERMISSION_MESSAGE),
                 actions = listOf(
-                    MiniAction(getString(R.string.open_settings), MiniButtonStyle.PRIMARY) { requestAllFilesAccess() },
-                    MiniAction(getString(R.string.copy_command), MiniButtonStyle.SECONDARY) {
-                        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.file_permission_title), cmd))
-                        toast(getString(R.string.copied))
+                    MiniAction(s(S.OPEN_SETTINGS), MiniButtonStyle.PRIMARY) { requestAllFilesAccess() },
+                    MiniAction(s(S.COPY_COMMAND), MiniButtonStyle.SECONDARY) {
+                        copyToClipboard(s(S.FILE_PERMISSION_TITLE), cmd)
                         pendingWriteAction = null
                     },
-                    MiniAction(getString(R.string.cancel), MiniButtonStyle.SECONDARY) { pendingWriteAction = null },
+                    MiniAction(s(S.CANCEL), MiniButtonStyle.SECONDARY) { pendingWriteAction = null },
                 ),
                 style = MiniConfirmStyle.CARD,
             ).apply {
@@ -864,7 +863,7 @@ class MainActivity : Activity() {
                 permissionSettingsRequested = false
                 pendingWriteAction = null
                 showPermissionHint()
-                toast(getString(R.string.file_permission_hint))
+                toast(s(S.FILE_PERMISSION_HINT))
             }
         }
     }
@@ -905,7 +904,7 @@ class MainActivity : Activity() {
                     apply()
                 }
                 if (changed) replaceAlbumsGrid()
-                else albumAdapter?.refreshEmptyStatusIfChanged()
+                else albumGrid?.refreshEmptyStatusIfChanged()
                 when (page) {
                     Page.PICK_ALBUM -> rebuildAlbumPicker()
                     Page.SELECT_ALBUMS -> rebuildAlbumSelection()
@@ -918,7 +917,7 @@ class MainActivity : Activity() {
 
     private fun scanMediaStoreImages(includeHidden: Boolean): LinkedHashMap<String, MutableList<Pic>> {
         val all = mutableListOf<Pic>()
-        val projection = buildList {
+        val projection = ArrayList<String>(7).apply {
             add(MediaStore.Images.Media._ID)
             add(MediaStore.Images.Media.DATA)
             if (Build.VERSION.SDK_INT >= 29) add(MediaStore.Images.Media.RELATIVE_PATH)
@@ -1143,7 +1142,7 @@ class MainActivity : Activity() {
     private var crownLoad = false
     private var lastPageDirection = 1
 
-    private data class DragNeighbor(val index: Int, val view: PhotoView, val preview: ViewerPreview)
+    private class DragNeighbor(val index: Int, val view: PhotoView, val preview: ViewerPreview)
 
     private fun trackPhotoDrag(photo: PhotoView, distance: Float) {
         if (page != Page.VIEWER || viewer !== photo || isExternal || pendingViewerIndex != null) return
@@ -1756,16 +1755,29 @@ class MainActivity : Activity() {
         cancelDetailRequests()
     }
 
-    private data class ViewerPreviewKey(
+    private class ViewerPreviewKey(
         val path: String, val modified: Long, val size: Long, val width: Int, val height: Int
-    )
+    ) {
+        override fun equals(other: Any?): Boolean =
+            other is ViewerPreviewKey && path == other.path && modified == other.modified &&
+                size == other.size && width == other.width && height == other.height
 
-    private data class ViewerPreview(
+        override fun hashCode(): Int {
+            var r = path.hashCode()
+            r = 31 * r + modified.hashCode()
+            r = 31 * r + size.hashCode()
+            r = 31 * r + width
+            r = 31 * r + height
+            return r
+        }
+    }
+
+    private class ViewerPreview(
         val key: ViewerPreviewKey, val metadata: ImageMetadata, val drawable: BitmapDrawable,
         val canPromote: Boolean, var wasDrawn: Boolean = false
     )
 
-    private data class ActivePhotoPreview(
+    private class ActivePhotoPreview(
         val photo: PhotoView,
         val key: ViewerPreviewKey,
         val metadata: ImageMetadata,
@@ -2085,7 +2097,7 @@ class MainActivity : Activity() {
                         val cb = work.callback
                         work.callback = null
                         work.targetPhoto = null
-                        cb?.invoke(ImageMetadata(1, 1), null, getString(R.string.image_load_failed), null, false)
+                        cb?.invoke(ImageMetadata(1, 1), null, s(S.IMAGE_LOAD_FAILED), null, false)
                     }
                     return@submit
                 }
@@ -2213,7 +2225,7 @@ class MainActivity : Activity() {
                         val activeCanPromote = promoted?.canPromote ?: previewCanPromote
                         if (targetPhoto != null && targetPhoto === viewer && viewerIndex == target) {
                             if (drawable == null) {
-                                toast(getString(R.string.image_load_failed))
+                                toast(s(S.IMAGE_LOAD_FAILED))
                             } else {
                                 currentPhotoPreview = if (rotation == 0f && drawable is BitmapDrawable &&
                                     !drawable.bitmap.isRecycled && !isHardwareBitmap(drawable.bitmap) &&
@@ -2294,7 +2306,7 @@ class MainActivity : Activity() {
                 crownPages.reset()
                 bounceViewerDrag(photo)
                 photo.requestDetailUpdate()
-                toast(getString(R.string.image_load_failed))
+                toast(s(S.IMAGE_LOAD_FAILED))
                 return
             }
             val activeKey = promoted?.key ?: previewKey
@@ -2355,7 +2367,7 @@ class MainActivity : Activity() {
 
     private fun backButton(): View = ui.iconButton(
         checkNotNull(getDrawable(R.drawable.ic_back)),
-        getString(R.string.back),
+        s(S.BACK),
     ) { onBackPressed() }
 
     private fun buildAlbumsPage(activate: Boolean = true): View {
@@ -2368,46 +2380,37 @@ class MainActivity : Activity() {
         val column = ui.page()
         val settingsButton = ui.iconButton(
             checkNotNull(getDrawable(R.drawable.ic_settings)),
-            getString(R.string.settings),
+            s(S.SETTINGS),
         ) {
             if (!animating && page == Page.ALBUMS) animateSlideToSettings()
         }
         val headerView = ui.header(
-            title = getString(R.string.albums),
+            title = s(S.ALBUMS),
             action = settingsButton,
             onTitleClick = { MiniHomeExit.finishWithoutTransition(this, removeTask = true) },
         )
-        (headerView as ViewGroup).getChildAt(0).contentDescription = getString(R.string.albums_exit_description)
+        (headerView as ViewGroup).getChildAt(0).contentDescription = s(S.ALBUMS_EXIT_DESCRIPTION)
         column.addView(headerView, LinearLayout.LayoutParams(-1, -2))
 
-        val manager = GridLayoutManager(this, 1)
-        albumGrid = object : RecyclerView(this) {
-            override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-                if (View.MeasureSpec.getMode(widthSpec) != View.MeasureSpec.UNSPECIFIED) {
-                    val widthPx = View.MeasureSpec.getSize(widthSpec) - paddingLeft - paddingRight
-                    val widthDp = widthPx / resources.displayMetrics.density
-                    val config = resources.configuration
-                    val columns = MiniLayout.columns(widthDp, config.fontScale, config.isScreenRound)
-                    if (manager.spanCount != columns) manager.spanCount = columns
-                }
-                super.onMeasure(widthSpec, heightSpec)
-            }
-        }.apply {
-            layoutManager = manager
-            overScrollMode = View.OVER_SCROLL_NEVER
-            itemAnimator = AlbumItemAnimator(tokens.motion)
-            manager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
-                override fun getSpanSize(position: Int): Int =
-                    if (albumAdapter?.isEmpty == true) manager.spanCount else 1
-            }
-        }
-        albumAdapter = AlbumAdapter().also { albumGrid!!.adapter = it }
+        val grid = AlbumGridView<AlbumEntry, AlbumHolder>(
+            context = this,
+            motion = tokens.motion,
+            gapPx = dp(tokens.dimensions.mediaGap),
+            keyOf = { it.folder },
+            sameContent = { a, b -> a.pinned == b.pinned && a.photos == b.photos },
+            createHolder = { createAlbumHolder() },
+            bindHolder = { holder, entry -> bindAlbumHolder(holder, entry) },
+            unbindHolder = { holder -> unbindAlbumHolder(holder) },
+            emptyKey = { currentAlbumEmptyKey() },
+            createEmptyView = { createAlbumEmptyView() },
+        )
+        albumGrid = grid
         replaceAlbumsGrid()
-        column.addView(albumGrid, LinearLayout.LayoutParams(-1, 0, 1f))
+        column.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
         return column
     }
 
-    private data class AlbumEntry(val folder: String, val photos: List<Pic>, val pinned: Boolean)
+    private class AlbumEntry(val folder: String, val photos: List<Pic>, val pinned: Boolean)
 
     private var sortSummaryView: TextView? = null
 
@@ -2421,12 +2424,12 @@ class MainActivity : Activity() {
         val raw = try { prefs.getString(PINNED_ALBUMS_KEY, null) } catch (_: Exception) { null } ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    val value = arr.optString(i)
-                    if (value.isNotEmpty() && value !in this) add(value)
-                }
+            val list = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val value = arr.optString(i)
+                if (value.isNotEmpty() && value !in list) list.add(value)
             }
+            list
         } catch (_: Exception) {
             emptyList()
         }
@@ -2436,19 +2439,19 @@ class MainActivity : Activity() {
         prefs.edit().putString(PINNED_ALBUMS_KEY, JSONArray(pinned).toString()).apply()
     }
 
-    private fun sortModeLabel(mode: SortMode, isAlbum: Boolean): String = getString(
+    private fun sortModeLabel(mode: SortMode, isAlbum: Boolean): String = s(
         when (mode) {
-            SortMode.MODIFIED_DESC -> R.string.sort_mode_modified_desc
-            SortMode.MODIFIED_ASC -> R.string.sort_mode_modified_asc
-            SortMode.NAME_ASC -> if (isAlbum) R.string.sort_album_name_asc else R.string.sort_mode_name_asc
-            SortMode.NAME_DESC -> if (isAlbum) R.string.sort_album_name_desc else R.string.sort_mode_name_desc
-            SortMode.SIZE_DESC -> R.string.sort_mode_size_desc
-            SortMode.SIZE_ASC -> R.string.sort_mode_size_asc
+            SortMode.MODIFIED_DESC -> S.SORT_MODE_MODIFIED_DESC
+            SortMode.MODIFIED_ASC -> S.SORT_MODE_MODIFIED_ASC
+            SortMode.NAME_ASC -> if (isAlbum) S.SORT_ALBUM_NAME_ASC else S.SORT_MODE_NAME_ASC
+            SortMode.NAME_DESC -> if (isAlbum) S.SORT_ALBUM_NAME_DESC else S.SORT_MODE_NAME_DESC
+            SortMode.SIZE_DESC -> S.SORT_MODE_SIZE_DESC
+            SortMode.SIZE_ASC -> S.SORT_MODE_SIZE_ASC
         }
     )
 
-    private fun sortSummaryText(): String = getString(
-        R.string.sort_summary,
+    private fun sortSummaryText(): String = s(
+        S.SORT_SUMMARY,
         sortModeLabel(albumSortMode, isAlbum = true),
         sortModeLabel(photoSortMode, isAlbum = false),
     )
@@ -2502,15 +2505,15 @@ class MainActivity : Activity() {
         lateinit var albumButton: Button
         lateinit var photoButton: Button
         fun refreshLabels() {
-            albumButton.text = getString(R.string.sort_albums_label, sortModeLabel(currentAlbumSort, isAlbum = true))
-            photoButton.text = getString(R.string.sort_photos_label, sortModeLabel(currentPhotoSort, isAlbum = false))
+            albumButton.text = s(S.SORT_ALBUMS_LABEL, sortModeLabel(currentAlbumSort, isAlbum = true))
+            photoButton.text = s(S.SORT_PHOTOS_LABEL, sortModeLabel(currentPhotoSort, isAlbum = false))
             sortSummaryView?.text = sortSummaryText()
         }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val space = dp(tokens.dimensions.spaceSm)
             albumButton = ui.button(
-                getString(R.string.sort_albums_label, sortModeLabel(currentAlbumSort, isAlbum = true)),
+                s(S.SORT_ALBUMS_LABEL, sortModeLabel(currentAlbumSort, isAlbum = true)),
                 MiniButtonStyle.SECONDARY,
             ) {
                 currentAlbumSort = currentAlbumSort.next()
@@ -2520,7 +2523,7 @@ class MainActivity : Activity() {
                 replaceAlbumsGrid()
             }.also(::applyDialogOptionStyle)
             photoButton = ui.button(
-                getString(R.string.sort_photos_label, sortModeLabel(currentPhotoSort, isAlbum = false)),
+                s(S.SORT_PHOTOS_LABEL, sortModeLabel(currentPhotoSort, isAlbum = false)),
                 MiniButtonStyle.SECONDARY,
             ) {
                 currentPhotoSort = currentPhotoSort.next()
@@ -2532,14 +2535,14 @@ class MainActivity : Activity() {
             addView(albumButton, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = space })
             addView(photoButton, LinearLayout.LayoutParams(-1, -2))
             addView(TextView(this@MainActivity).apply {
-                text = getString(R.string.sort_manga_note)
+                text = s(S.SORT_MANGA_NOTE)
                 textSize = tokens.dimensions.captionSp.toFloat()
                 setTextColor(tokens.colors.muted)
                 setPadding(dp(tokens.dimensions.spaceXs), space, dp(tokens.dimensions.spaceXs), 0)
             })
         }
         showMiniDialog(
-            title = R.string.sort_order,
+            title = S.SORT_ORDER,
             content = body,
             actions = emptyList(),
         )
@@ -2556,151 +2559,87 @@ class MainActivity : Activity() {
     }
 
     private fun replaceAlbumsGrid() {
-        albumAdapter?.submitList(visibleAlbums())
+        albumGrid?.submit(visibleAlbums())
     }
 
-    private inner class AlbumAdapter : RecyclerView.Adapter<AlbumAdapter.Holder>() {
-        private var items: List<AlbumEntry> = emptyList()
-        private var lastEmptyKey: Int = -1
-        val isEmpty get() = items.isEmpty()
+    private class AlbumHolder(host: FrameLayout, val card: mini.ui.MiniMediaCard, val pinDot: View) : AlbumGridView.Holder(host) {
+        var boundFolder: String? = null
+    }
 
-        private fun currentEmptyKey(): Int = when {
-            !isEmpty -> 0
-            permissionDenied -> 1
-            scanning -> 2
-            albums.isNotEmpty() -> 3
-            else -> 4
-        }
+    private fun currentAlbumEmptyKey(): Int = when {
+        permissionDenied -> 1
+        scanning -> 2
+        albums.isNotEmpty() -> 3
+        else -> 4
+    }
 
-        fun refreshEmptyStatusIfChanged() {
-            if (!isEmpty) return
-            val nextKey = currentEmptyKey()
-            if (nextKey != lastEmptyKey) {
-                lastEmptyKey = nextKey
-                notifyItemChanged(0)
+    private fun createAlbumEmptyView(): View = when {
+        permissionDenied -> ui.status(
+            MiniStatus.ERROR,
+            s(S.PHOTO_ACCESS_REQUIRED),
+            action = ui.button(s(S.GRANT_ACCESS), MiniButtonStyle.PRIMARY) {
+                ensurePermissionAndScan()
+            },
+        )
+        scanning -> ui.status(MiniStatus.LOADING, s(S.SCANNING))
+        albums.isNotEmpty() -> ui.status(
+            MiniStatus.EMPTY,
+            s(S.NO_HOME_ALBUMS),
+            action = ui.button(s(S.HOME_ALBUMS), MiniButtonStyle.SECONDARY) {
+                showAlbumSelection(Page.ALBUMS)
+            },
+        )
+        else -> ui.status(MiniStatus.EMPTY, s(S.NO_ALBUMS))
+    }
+
+    private fun createAlbumHolder(): AlbumHolder {
+        val host = FrameLayout(this)
+        val mediaCard = ui.mediaCard().also { card ->
+            // Apply Option A high-contrast title bar without any card border stroke.
+            val barColor = elevatedBarColor
+            val titleColor = elevatedBarTextColor
+            val radius = dp(tokens.dimensions.mediaRadius).toFloat()
+            card.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = radius
+                setColor(barColor)
             }
-        }
-
-        inner class Holder(val host: FrameLayout) : RecyclerView.ViewHolder(host) {
-            val card = ui.mediaCard().also { mediaCard ->
-                // Apply Option A high-contrast title bar without any card border stroke.
-                val barColor = elevatedBarColor
-                val titleColor = elevatedBarTextColor
-                val radius = dp(tokens.dimensions.mediaRadius).toFloat()
-                mediaCard.background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = radius
-                    setColor(barColor)
-                }
-                (mediaCard.getChildAt(1) as? TextView)?.apply {
-                    setBackgroundColor(barColor)
-                    setTextColor(titleColor)
-                }
-                host.addView(mediaCard, FrameLayout.LayoutParams(-1, -2))
+            (card.getChildAt(1) as? TextView)?.apply {
+                setBackgroundColor(barColor)
+                setTextColor(titleColor)
             }
-            val pinDot = View(this@MainActivity).apply {
-                val dotSize = dp(8)
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(tokens.colors.accent)
-                    setStroke(dp(1).coerceAtLeast(1), bg)
-                }
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                visibility = View.GONE
-                val lp = FrameLayout.LayoutParams(dotSize, dotSize, Gravity.TOP or Gravity.END).apply {
-                    topMargin = dp(6)
-                    marginEnd = dp(6)
-                }
-                host.addView(this, lp)
+            host.addView(card, FrameLayout.LayoutParams(-1, -2))
+        }
+        val pinDot = View(this).apply {
+            val dotSize = dp(8)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(tokens.colors.accent)
+                setStroke(dp(1).coerceAtLeast(1), bg)
             }
-            val statusHost = FrameLayout(this@MainActivity).also {
-                host.addView(it, FrameLayout.LayoutParams(-1, -2))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            visibility = View.GONE
+            val lp = FrameLayout.LayoutParams(dotSize, dotSize, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(6)
+                marginEnd = dp(6)
             }
-            var boundFolder: String? = null
+            host.addView(this, lp)
         }
+        return AlbumHolder(host, mediaCard, pinDot)
+    }
 
-        fun submitList(next: List<AlbumEntry>) {
-            val previous = items
-            val prevEmptyKey = lastEmptyKey
-            val oldCount = max(1, previous.size)
-            val newCount = max(1, next.size)
-            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-                override fun getOldListSize(): Int = oldCount
-                override fun getNewListSize(): Int = newCount
-                override fun areItemsTheSame(oldPosition: Int, newPosition: Int): Boolean {
-                    if (previous.isEmpty() || next.isEmpty()) return previous.isEmpty() && next.isEmpty()
-                    return previous[oldPosition].folder == next[newPosition].folder
-                }
-                override fun areContentsTheSame(oldPosition: Int, newPosition: Int): Boolean {
-                    if (previous.isEmpty() || next.isEmpty()) return true
-                    return previous[oldPosition] == next[newPosition]
-                }
-            })
-            items = next
-            val nextEmptyKey = currentEmptyKey()
-            lastEmptyKey = nextEmptyKey
-            diff.dispatchUpdatesTo(this)
-            if (items.isEmpty() && prevEmptyKey != nextEmptyKey) notifyItemChanged(0)
-        }
+    private fun unbindAlbumHolder(holder: AlbumHolder) {
+        holder.boundFolder = null
+        holder.card.tag = null
+        holder.card.bind("", null, null)
+        holder.card.setOnLongClickListener(null)
+        holder.pinDot.visibility = View.GONE
+    }
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder =
-            Holder(FrameLayout(this@MainActivity).apply {
-                layoutParams = RecyclerView.LayoutParams(-1, -2)
-                val gap = dp(tokens.dimensions.mediaGap)
-                setPadding(gap / 2, 0, gap - gap / 2, gap)
-            })
-
-        override fun getItemCount(): Int = if (isEmpty) 1 else items.size
-
-        override fun onViewRecycled(holder: Holder) {
-            holder.boundFolder = null
-            holder.card.tag = null
-            holder.card.bind("", null, null)
-            holder.card.setOnLongClickListener(null)
-            holder.pinDot.visibility = View.GONE
-            MiniTransitions.cancelAndReset(holder.card)
-            super.onViewRecycled(holder)
-        }
-
-        override fun onBindViewHolder(holder: Holder, position: Int) {
-            if (isEmpty) {
-                holder.boundFolder = null
-                holder.card.tag = null
-                holder.card.visibility = View.GONE
-                holder.card.bind("", null, null)
-                holder.card.setOnLongClickListener(null)
-                holder.pinDot.visibility = View.GONE
-                holder.statusHost.visibility = View.VISIBLE
-                holder.statusHost.removeAllViews()
-                val statusView = when {
-                    permissionDenied -> ui.status(
-                        MiniStatus.ERROR,
-                        getString(R.string.photo_access_required),
-                        action = ui.button(getString(R.string.grant_access), MiniButtonStyle.PRIMARY) {
-                            ensurePermissionAndScan()
-                        },
-                    )
-                    scanning -> ui.status(MiniStatus.LOADING, getString(R.string.scanning))
-                    albums.isNotEmpty() -> ui.status(
-                        MiniStatus.EMPTY,
-                        getString(R.string.no_home_albums),
-                        action = ui.button(getString(R.string.home_albums), MiniButtonStyle.SECONDARY) {
-                            showAlbumSelection(Page.ALBUMS)
-                        },
-                    )
-                    else -> ui.status(MiniStatus.EMPTY, getString(R.string.no_albums))
-                }
-                holder.statusHost.addView(statusView, FrameLayout.LayoutParams(-1, -2))
-                return
-            }
-            holder.statusHost.visibility = View.GONE
-            holder.statusHost.removeAllViews()
-            holder.card.visibility = View.VISIBLE
-            val entry = items[position]
-            holder.boundFolder = entry.folder
-            holder.pinDot.visibility = if (entry.pinned) View.VISIBLE else View.GONE
-            bindAlbumCard(holder, entry.folder, entry.photos)
-        }
+    private fun bindAlbumHolder(holder: AlbumHolder, entry: AlbumEntry) {
+        holder.boundFolder = entry.folder
+        holder.pinDot.visibility = if (entry.pinned) View.VISIBLE else View.GONE
+        bindAlbumCard(holder, entry.folder, entry.photos)
     }
 
     private fun settingsEntryRow(title: CharSequence, summary: CharSequence, onClick: () -> Unit): View {
@@ -2731,13 +2670,19 @@ class MainActivity : Activity() {
     }
 
     private fun storageStatusText(): String = when {
-        Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager() -> getString(R.string.storage_status_full)
-        checkSelfPermission(readImagesPermission()) == PackageManager.PERMISSION_GRANTED -> getString(R.string.storage_status_standard)
-        hasLimitedVisualMediaAccess() -> getString(R.string.storage_status_limited)
-        else -> getString(R.string.storage_status_none)
+        Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager() -> s(S.STORAGE_STATUS_FULL)
+        checkSelfPermission(readImagesPermission()) == PackageManager.PERMISSION_GRANTED -> s(S.STORAGE_STATUS_STANDARD)
+        hasLimitedVisualMediaAccess() -> s(S.STORAGE_STATUS_LIMITED)
+        else -> s(S.STORAGE_STATUS_NONE)
     }
 
-    private fun currentVersionLabel(): String = runCatching {
+    private fun copyToClipboard(label: String, text: String) {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        toast(s(S.COPIED))
+    }
+
+    private fun currentVersionLabel(): String = try {
         val info = if (Build.VERSION.SDK_INT >= 33) {
             packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
         } else {
@@ -2745,55 +2690,57 @@ class MainActivity : Activity() {
             packageManager.getPackageInfo(packageName, 0)
         }
         val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
-        getString(R.string.about_version_code, info.versionName.orEmpty(), code)
-    }.getOrDefault("")
+        s(S.ABOUT_VERSION_CODE, info.versionName.orEmpty(), code)
+    } catch (_: Exception) {
+        ""
+    }
 
     private fun buildSettingsPage(): View = buildSettingsPage(activate = true)
 
     private fun buildSettingsPage(activate: Boolean): View {
         if (activate) page = Page.SETTINGS
         val scaffold = ui.scrollPage(
-            title = getString(R.string.settings),
+            title = s(S.SETTINGS),
             leadingAction = backButton(),
         )
         settingsScroll = scaffold.scroll
-        val themeSummary = getString(
+        val themeSummary = s(
             when (themeMode) {
-                MiniThemeMode.DARK -> R.string.theme_dark
-                MiniThemeMode.LIGHT -> R.string.theme_light
-                MiniThemeMode.SYSTEM -> R.string.theme_system
+                MiniThemeMode.DARK -> S.THEME_DARK
+                MiniThemeMode.LIGHT -> S.THEME_LIGHT
+                MiniThemeMode.SYSTEM -> S.THEME_SYSTEM
             },
         )
-        val crownShort = getString(
+        val crownShort = s(
             when (crownMode) {
-                CrownMode.STANDARD -> R.string.crown_mode_standard_short
-                CrownMode.VERTICAL_WHEEL -> R.string.crown_mode_wheel_short
-                CrownMode.ROTARY_ENCODER -> R.string.crown_mode_rotary_short
+                CrownMode.STANDARD -> S.CROWN_MODE_STANDARD_SHORT
+                CrownMode.VERTICAL_WHEEL -> S.CROWN_MODE_WHEEL_SHORT
+                CrownMode.ROTARY_ENCODER -> S.CROWN_MODE_ROTARY_SHORT
             },
         )
-        val crownSummary = getString(R.string.crown_summary, crownShort, (crownSensitivity * 100f).roundToInt())
+        val crownSummary = s(S.CROWN_SUMMARY, crownShort, (crownSensitivity * 100f).roundToInt())
         val langSummary = when (languageTag) {
-            "zh" -> getString(R.string.lang_zh)
-            "en" -> getString(R.string.lang_en)
-            else -> getString(R.string.lang_system)
+            "zh" -> s(S.LANG_ZH)
+            "en" -> S.LANG_EN
+            else -> s(S.LANG_SYSTEM)
         }
         scaffold.body.apply {
-            addView(settingsEntryRow(getString(R.string.section_albums), sortSummaryText()) {
+            addView(settingsEntryRow(s(S.SECTION_ALBUMS), sortSummaryText()) {
                 openSettingsSubpage(Page.SETTINGS_GALLERY, buildGallerySettingsPage())
             })
-            addView(settingsEntryRow(getString(R.string.section_interaction), crownSummary) {
+            addView(settingsEntryRow(s(S.SECTION_INTERACTION), crownSummary) {
                 openSettingsSubpage(Page.SETTINGS_CROWN, buildCrownSettingsPage())
             })
-            addView(settingsEntryRow(getString(R.string.appearance), themeSummary) {
+            addView(settingsEntryRow(s(S.APPEARANCE), themeSummary) {
                 openSettingsSubpage(Page.SETTINGS_APPEARANCE, buildAppearanceSettingsPage())
             })
-            addView(settingsEntryRow(getString(R.string.section_language), langSummary) {
+            addView(settingsEntryRow(s(S.SECTION_LANGUAGE), langSummary) {
                 openSettingsSubpage(Page.SETTINGS_LANGUAGE, buildLanguageSettingsPage())
             })
-            addView(settingsEntryRow(getString(R.string.storage), storageStatusText()) {
+            addView(settingsEntryRow(s(S.STORAGE), storageStatusText()) {
                 openSettingsSubpage(Page.SETTINGS_STORAGE, buildStorageSettingsPage())
             })
-            addView(settingsEntryRow(getString(R.string.section_about), currentVersionLabel()) {
+            addView(settingsEntryRow(s(S.SECTION_ABOUT), currentVersionLabel()) {
                 openSettingsSubpage(Page.ABOUT, buildAboutPage())
             })
         }
@@ -2801,45 +2748,45 @@ class MainActivity : Activity() {
     }
 
     private fun buildGallerySettingsPage(): View {
-        val scaffold = ui.scrollPage(title = getString(R.string.section_albums), leadingAction = backButton())
+        val scaffold = ui.scrollPage(title = s(S.SECTION_ALBUMS), leadingAction = backButton())
         scaffold.body.apply {
-            addView(settingCard(getString(R.string.home_albums), getString(R.string.home_albums_summary)) { showAlbumSelection(Page.SETTINGS) })
-            addView(settingCard(getString(R.string.new_album), getString(R.string.new_album_summary)) { ensureWriteAccess { newAlbum() } })
-            addView(switchCard(getString(R.string.enable_manga_mode), mangaMode) {
+            addView(settingCard(s(S.HOME_ALBUMS), s(S.HOME_ALBUMS_SUMMARY)) { showAlbumSelection(Page.SETTINGS) })
+            addView(settingCard(s(S.NEW_ALBUM), s(S.NEW_ALBUM_SUMMARY)) { ensureWriteAccess { newAlbum() } })
+            addView(switchCard(s(S.ENABLE_MANGA_MODE), mangaMode) {
                 prefs.edit().putBoolean("mangaMode", it).apply()
             })
-            addView(switchCard(getString(R.string.scan_hidden_files), prefs.getBoolean("hidden", false)) {
+            addView(switchCard(s(S.SCAN_HIDDEN_FILES), prefs.getBoolean("hidden", false)) {
                 prefs.edit().putBoolean("hidden", it).apply()
                 scan()
             })
             addView(TextView(widgetContext).apply {
-                text = getString(R.string.scan_hidden_files_summary)
+                text = s(S.SCAN_HIDDEN_FILES_SUMMARY)
                 textSize = tokens.dimensions.captionSp.toFloat()
                 setTextColor(tokens.colors.muted)
                 setPaddingRelative(dp(tokens.dimensions.spaceMd), 0, dp(tokens.dimensions.spaceMd), dp(tokens.dimensions.spaceXs))
             })
             val initialSortSummary = sortSummaryText()
-            val sortRow = settingCard(getString(R.string.sort_order), initialSortSummary) { showSortDialog() }
+            val sortRow = settingCard(s(S.SORT_ORDER), initialSortSummary) { showSortDialog() }
             sortSummaryView = findTextViewByText(sortRow, initialSortSummary)
             addView(sortRow)
-            addView(settingCard(getString(R.string.rescan), getString(R.string.rescan_summary)) { scan(); toast(getString(R.string.scanning)) })
+            addView(settingCard(s(S.RESCAN), s(S.RESCAN_SUMMARY)) { scan(); toast(s(S.SCANNING)) })
         }
         return scaffold.page
     }
 
     private fun buildCrownSettingsPage(): View {
-        val scaffold = ui.scrollPage(title = getString(R.string.section_interaction), leadingAction = backButton())
+        val scaffold = ui.scrollPage(title = s(S.SECTION_INTERACTION), leadingAction = backButton())
         val modes = listOf(CrownMode.STANDARD, CrownMode.VERTICAL_WHEEL, CrownMode.ROTARY_ENCODER)
         scaffold.body.apply {
-            addView(switchCard(getString(R.string.crown_zoom), prefs.getBoolean("crownZoom", true)) {
+            addView(switchCard(s(S.CROWN_ZOOM), prefs.getBoolean("crownZoom", true)) {
                 prefs.edit().putBoolean("crownZoom", it).apply()
                 crownPages.reset()
             })
             addView(ui.radioGroup(
                 listOf(
-                    getString(R.string.crown_mode_standard),
-                    getString(R.string.crown_mode_wheel),
-                    getString(R.string.crown_mode_rotary),
+                    s(S.CROWN_MODE_STANDARD),
+                    s(S.CROWN_MODE_WHEEL),
+                    s(S.CROWN_MODE_ROTARY),
                 ),
                 modes.indexOf(crownMode).coerceAtLeast(0),
             ) { idx ->
@@ -2853,13 +2800,13 @@ class MainActivity : Activity() {
     }
 
     private fun buildAppearanceSettingsPage(): View {
-        val scaffold = ui.scrollPage(title = getString(R.string.appearance), leadingAction = backButton())
+        val scaffold = ui.scrollPage(title = s(S.APPEARANCE), leadingAction = backButton())
         scaffold.body.apply {
             addView(themeCard())
-            addView(switchCard(getString(R.string.motion_enabled), motionEnabled) {
+            addView(switchCard(s(S.MOTION_ENABLED), motionEnabled) {
                 prefs.edit().putBoolean("motionEnabled", it).apply()
             })
-            addView(switchCard(getString(R.string.home_swipe_preview), homeSwipePreview) {
+            addView(switchCard(s(S.HOME_SWIPE_PREVIEW), homeSwipePreview) {
                 prefs.edit().putBoolean("homeSwipePreview", it).apply()
             })
         }
@@ -2867,10 +2814,10 @@ class MainActivity : Activity() {
     }
 
     private fun buildLanguageSettingsPage(): View {
-        val scaffold = ui.scrollPage(title = getString(R.string.section_language), leadingAction = backButton())
+        val scaffold = ui.scrollPage(title = s(S.SECTION_LANGUAGE), leadingAction = backButton())
         val options = listOf("system", "zh", "en")
         scaffold.body.addView(ui.radioGroup(
-            listOf(getString(R.string.lang_system), getString(R.string.lang_zh), getString(R.string.lang_en)),
+            listOf(s(S.LANG_SYSTEM), s(S.LANG_ZH), S.LANG_EN),
             options.indexOf(languageTag).coerceAtLeast(0),
         ) { idx ->
             val next = options[idx]
@@ -2883,27 +2830,25 @@ class MainActivity : Activity() {
     }
 
     private fun buildStorageSettingsPage(): View {
-        val scaffold = ui.scrollPage(title = getString(R.string.storage), leadingAction = backButton())
+        val scaffold = ui.scrollPage(title = s(S.STORAGE), leadingAction = backButton())
         scaffold.body.apply {
-            addView(settingCard(getString(R.string.storage), storageStatusText()) {
+            addView(settingCard(s(S.STORAGE), storageStatusText()) {
                 if (!hasGalleryReadAccess()) ensurePermissionAndScan()
             })
             if (Build.VERSION.SDK_INT >= 30) {
-                addView(ui.sectionHeader(getString(R.string.storage_optional_all_files)))
+                addView(ui.sectionHeader(s(S.STORAGE_OPTIONAL_ALL_FILES)))
                 addView(settingCard(
-                    getString(R.string.full_access),
-                    if (Environment.isExternalStorageManager()) getString(R.string.storage_status_full) else getString(R.string.open_settings),
+                    s(S.FULL_ACCESS),
+                    if (Environment.isExternalStorageManager()) s(S.STORAGE_STATUS_FULL) else s(S.OPEN_SETTINGS),
                 ) { requestAllFilesAccess() })
                 addView(TextView(widgetContext).apply {
-                    text = "${getString(R.string.storage_optional_tip)}\n${getString(R.string.storage_permission_adb_cmd)}"
+                    text = "${s(S.STORAGE_OPTIONAL_TIP)}\n${S.STORAGE_PERMISSION_ADB_CMD}"
                     textSize = tokens.dimensions.captionSp.toFloat()
                     setTextColor(tokens.colors.muted)
                     setPaddingRelative(dp(tokens.dimensions.spaceMd), 0, dp(tokens.dimensions.spaceMd), dp(tokens.dimensions.spaceXs))
                 })
-                addView(ui.button(getString(R.string.copy_command), MiniButtonStyle.SECONDARY) {
-                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.storage_optional_all_files), getString(R.string.storage_permission_adb_cmd)))
-                    toast(getString(R.string.copied))
+                addView(ui.button(s(S.COPY_COMMAND), MiniButtonStyle.SECONDARY) {
+                    copyToClipboard(s(S.STORAGE_OPTIONAL_ALL_FILES), S.STORAGE_PERMISSION_ADB_CMD)
                 })
             }
         }
@@ -2911,7 +2856,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildAboutPage(): View {
-        val scaffold = ui.scrollPage(title = getString(R.string.section_about), leadingAction = backButton())
+        val scaffold = ui.scrollPage(title = s(S.SECTION_ABOUT), leadingAction = backButton())
         val d = tokens.dimensions
         val pad = dp(d.spaceMd)
         val card = ui.column(d.spaceXs).apply {
@@ -2928,10 +2873,10 @@ class MainActivity : Activity() {
             })
             listOf(
                 currentVersionLabel(),
-                getString(R.string.about_framework),
-                getString(R.string.about_package, packageName),
-                getString(R.string.about_license),
-                getString(R.string.about_privacy),
+                s(S.ABOUT_FRAMEWORK),
+                s(S.ABOUT_PACKAGE, packageName),
+                s(S.ABOUT_LICENSE),
+                s(S.ABOUT_PRIVACY),
             ).forEach { line ->
                 addView(TextView(widgetContext).apply {
                     text = line
@@ -2941,32 +2886,34 @@ class MainActivity : Activity() {
             }
         }
         scaffold.body.addView(card)
-        scaffold.body.addView(ui.button(getString(R.string.check_for_updates)) { openReleases() })
+        scaffold.body.addView(ui.button(s(S.CHECK_FOR_UPDATES)) { openReleases() })
         return scaffold.page
     }
 
     private fun currentPhotoTitle(): String {
-        val pic = viewerPics.getOrNull(viewerIndex) ?: return getString(R.string.more_actions)
+        val pic = viewerPics.getOrNull(viewerIndex) ?: return s(S.MORE_ACTIONS)
         return if (pic.path.startsWith("content:")) {
-            viewer?.contentDescription?.toString()?.takeIf { it.isNotBlank() } ?: getString(R.string.more_actions)
+            viewer?.contentDescription?.toString()?.takeIf { it.isNotBlank() } ?: s(S.MORE_ACTIONS)
         } else {
-            File(pic.path).name.ifBlank { getString(R.string.more_actions) }
+            File(pic.path).name.ifBlank { s(S.MORE_ACTIONS) }
         }
     }
 
-    private fun photoActionTypes(): List<PhotoAction> = buildList {
-        add(PhotoAction.COPY)
-        add(PhotoAction.MOVE)
+    private fun photoActionTypes(): List<PhotoAction> {
+        val list = ArrayList<PhotoAction>(7)
+        list.add(PhotoAction.COPY)
+        list.add(PhotoAction.MOVE)
         viewerPics.getOrNull(viewerIndex)?.let { pic ->
-            if (canRenamePhoto(pic)) add(PhotoAction.RENAME)
+            if (canRenamePhoto(pic)) list.add(PhotoAction.RENAME)
         }
-        if (mangaViewer == null) add(PhotoAction.ROTATE)
-        if (!isExternal) add(PhotoAction.SET_COVER)
+        if (mangaViewer == null) list.add(PhotoAction.ROTATE)
+        if (!isExternal) list.add(PhotoAction.SET_COVER)
         viewerPics.getOrNull(viewerIndex)?.let { pic ->
-            if (photoVisibilityTarget(pic, hide = true) != null) add(PhotoAction.HIDE)
-            else if (photoVisibilityTarget(pic, hide = false) != null) add(PhotoAction.PUBLISH)
+            if (photoVisibilityTarget(pic, hide = true) != null) list.add(PhotoAction.HIDE)
+            else if (photoVisibilityTarget(pic, hide = false) != null) list.add(PhotoAction.PUBLISH)
         }
-        add(PhotoAction.DELETE)
+        list.add(PhotoAction.DELETE)
+        return list
     }
 
     private fun populateActionsBody(body: LinearLayout, types: List<PhotoAction>) {
@@ -2981,13 +2928,13 @@ class MainActivity : Activity() {
             val style = if (action == PhotoAction.DELETE) MiniButtonStyle.DANGER else MiniButtonStyle.SECONDARY
             val disabled = readOnlyExternal && (action == PhotoAction.DELETE || action == PhotoAction.MOVE)
             body.addView(
-                ui.button(getString(action.labelRes), style) { runAction(action) }.apply { isEnabled = !disabled },
+                ui.button(s(action.labelId), style) { runAction(action) }.apply { isEnabled = !disabled },
                 LinearLayout.LayoutParams(-1, -2),
             )
         }
         if (readOnlyExternal) {
             body.addView(TextView(widgetContext).apply {
-                text = getString(R.string.delete_unsupported_readonly)
+                text = s(S.DELETE_UNSUPPORTED_READONLY)
                 textSize = tokens.dimensions.captionSp.toFloat()
                 setTextColor(tokens.colors.muted)
                 setPaddingRelative(dp(tokens.dimensions.spaceMd), dp(tokens.dimensions.spaceXs), dp(tokens.dimensions.spaceMd), 0)
@@ -3016,72 +2963,71 @@ class MainActivity : Activity() {
         val source = File(folder)
         val hidden = source.name.startsWith('.')
         val isPinned = folder in pinnedAlbums()
-        val actions = buildList {
-            add(MiniAction(getString(if (isPinned) R.string.album_unpin else R.string.album_pin), MiniButtonStyle.SECONDARY) {
-                val updated = togglePinnedAlbum(pinnedAlbums(), folder)
-                savePinnedAlbums(updated)
-                albumsSelectionDirty = true
-                toast(getString(if (isPinned) R.string.album_unpinned else R.string.album_pinned))
+        val actions = ArrayList<MiniAction>(6)
+        actions.add(MiniAction(s(if (isPinned) S.ALBUM_UNPIN else S.ALBUM_PIN), MiniButtonStyle.SECONDARY) {
+            val updated = togglePinnedAlbum(pinnedAlbums(), folder)
+            savePinnedAlbums(updated)
+            albumsSelectionDirty = true
+            toast(s(if (isPinned) S.ALBUM_UNPINNED else S.ALBUM_PINNED))
+            albumActionFolder = null
+            returnToAlbums()
+        })
+        if (albumFolders.canEdit(source)) {
+            actions.add(MiniAction(s(S.ALBUM_RENAME), MiniButtonStyle.SECONDARY) { promptAlbumRename(source) })
+            actions.add(MiniAction(s(if (hidden) S.ALBUM_PUBLISH else S.ALBUM_HIDE), MiniButtonStyle.SECONDARY) {
+                val name = if (hidden) source.name.trimStart('.') else ".${source.name}"
+                if (validAlbumFolderName(name)) runAlbumFolderEdit(source, File(source.parentFile, name))
+                else toast(s(S.INVALID_ALBUM_NAME))
+            })
+        }
+        if (getCoverPath(folder) != null) {
+            actions.add(MiniAction(s(S.ALBUM_RESET_COVER), MiniButtonStyle.SECONDARY) {
+                coverPrefs.edit().remove(folder).apply()
                 albumActionFolder = null
                 returnToAlbums()
             })
-            if (albumFolders.canEdit(source)) {
-                add(MiniAction(getString(R.string.album_rename), MiniButtonStyle.SECONDARY) { promptAlbumRename(source) })
-                add(MiniAction(getString(if (hidden) R.string.album_publish else R.string.album_hide), MiniButtonStyle.SECONDARY) {
-                    val name = if (hidden) source.name.trimStart('.') else ".${source.name}"
-                    if (validAlbumFolderName(name)) runAlbumFolderEdit(source, File(source.parentFile, name))
-                    else toast(getString(R.string.invalid_album_name))
-                })
-            }
-            if (getCoverPath(folder) != null) {
-                add(MiniAction(getString(R.string.album_reset_cover), MiniButtonStyle.SECONDARY) {
-                    coverPrefs.edit().remove(folder).apply()
-                    albumActionFolder = null
-                    returnToAlbums()
-                })
-            }
-            if (albumFolders.canMoveToPictures(source)) {
-                add(MiniAction(getString(R.string.album_move_pictures), MiniButtonStyle.SECONDARY) {
-                    runAlbumFolderEdit(source, File(albumFolders.pictures, source.name))
-                })
-            }
-            if (albumFolders.canEdit(source)) {
-                add(MiniAction(getString(R.string.action_delete), MiniButtonStyle.DANGER) { confirmAlbumDelete(source) })
-            }
+        }
+        if (albumFolders.canMoveToPictures(source)) {
+            actions.add(MiniAction(s(S.ALBUM_MOVE_PICTURES), MiniButtonStyle.SECONDARY) {
+                runAlbumFolderEdit(source, File(albumFolders.pictures, source.name))
+            })
+        }
+        if (albumFolders.canEdit(source)) {
+            actions.add(MiniAction(s(S.ACTION_DELETE), MiniButtonStyle.DANGER) { confirmAlbumDelete(source) })
         }
         return actionButtonsPage(albumName(folder), actions)
     }
 
     private fun confirmAlbumDelete(source: File) = showMiniDialog(
-        title = R.string.album_delete_title,
-        messageText = getString(R.string.album_delete_message, albumName(source.path)),
+        title = S.ALBUM_DELETE_TITLE,
+        messageText = s(S.ALBUM_DELETE_MESSAGE, albumName(source.path)),
         actions = listOf(
-            MiniAction(getString(R.string.action_delete), MiniButtonStyle.DANGER) { runAlbumFolderEdit(source, null) },
-            MiniAction(getString(R.string.cancel), MiniButtonStyle.SECONDARY) {},
+            MiniAction(s(S.ACTION_DELETE), MiniButtonStyle.DANGER) { runAlbumFolderEdit(source, null) },
+            MiniAction(s(S.CANCEL), MiniButtonStyle.SECONDARY) {},
         ),
     )
 
     private fun promptAlbumRename(source: File) {
-        val input = ui.textField(initialText = source.name, hint = getString(R.string.album_name)).apply {
+        val input = ui.textField(initialText = source.name, hint = s(S.ALBUM_NAME)).apply {
             selectAll()
         }
         var dialogRef: Dialog? = null
         dialogRef = showMiniDialog(
-            title = R.string.album_rename,
+            title = S.ALBUM_RENAME,
             content = input,
             actions = listOf(
-                MiniAction(getString(R.string.album_rename), MiniButtonStyle.PRIMARY, dismissOnClick = false) {
+                MiniAction(s(S.ALBUM_RENAME), MiniButtonStyle.PRIMARY, dismissOnClick = false) {
                     val name = input.text.toString().trim()
                     when {
                         name == source.name -> dialogRef?.dismiss()
-                        !validAlbumFolderName(name) -> input.error = getString(R.string.invalid_album_name)
+                        !validAlbumFolderName(name) -> input.error = s(S.INVALID_ALBUM_NAME)
                         else -> {
                             dialogRef?.dismiss()
                             runAlbumFolderEdit(source, File(source.parentFile, name))
                         }
                     }
                 },
-                MiniAction(getString(R.string.cancel), MiniButtonStyle.SECONDARY) {},
+                MiniAction(s(S.CANCEL), MiniButtonStyle.SECONDARY) {},
             ),
         )
     }
@@ -3112,9 +3058,9 @@ class MainActivity : Activity() {
                                 else -> Unit
                             }
                         }
-                        AlbumEditResult.CONFLICT -> toast(getString(R.string.album_exists))
+                        AlbumEditResult.CONFLICT -> toast(s(S.ALBUM_EXISTS))
                         AlbumEditResult.FAILED -> {
-                            toast(getString(if (destination == null) R.string.album_delete_failed else R.string.album_edit_failed))
+                            toast(s(if (destination == null) S.ALBUM_DELETE_FAILED else S.ALBUM_EDIT_FAILED))
                             scan()
                         }
                     }
@@ -3203,15 +3149,15 @@ class MainActivity : Activity() {
         mangaProgressPrefs.edit().putString(folder, encodeMangaProgress(progress)).apply()
     }
 
-    private fun viewerOverlayIcon(iconRes: Int, descriptionRes: Int, onClick: () -> Unit): ImageButton =
+    private fun viewerOverlayIcon(iconRes: Int, descriptionId: Int, onClick: () -> Unit): ImageButton =
         ImageButton(this).apply {
             val size = (dp(tokens.dimensions.touchMin) * 0.75f).roundToInt()
             val pad = (size - dp(24)).coerceAtLeast(0) / 2
             layoutParams = LinearLayout.LayoutParams(size, size)
             setPadding(pad, pad, pad, pad)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = getString(descriptionRes)
-            if (Build.VERSION.SDK_INT >= 26) tooltipText = getString(descriptionRes)
+            contentDescription = s(descriptionId)
+            if (Build.VERSION.SDK_INT >= 26) tooltipText = s(descriptionId)
             setImageDrawable(getDrawable(iconRes))
             imageTintList = ColorStateList.valueOf(0xFFF1F4F7.toInt())
             backgroundTintList = null
@@ -3257,7 +3203,7 @@ class MainActivity : Activity() {
                 setColor(Color.argb(0xCC, 0x10, 0x12, 0x14))
                 cornerRadius = dp(tokens.dimensions.radius).toFloat()
             }
-            addView(viewerOverlayIcon(R.drawable.ic_back, R.string.back) { onBackPressed() })
+            addView(viewerOverlayIcon(R.drawable.ic_back, S.BACK) { onBackPressed() })
             val counter = TextView(this@MainActivity).apply {
                 textSize = tokens.dimensions.captionSp.toFloat()
                 setTextColor(0xFFF1F4F7.toInt())
@@ -3271,7 +3217,7 @@ class MainActivity : Activity() {
                 marginStart = dp(tokens.dimensions.spaceXs)
                 marginEnd = dp(tokens.dimensions.spaceXs)
             })
-            addView(viewerOverlayIcon(R.drawable.ic_more, R.string.more_actions) {
+            addView(viewerOverlayIcon(R.drawable.ic_more, S.MORE_ACTIONS) {
                 if (!animating && page == Page.VIEWER) animateSlideToActions()
             })
             isClickable = true
@@ -3293,15 +3239,16 @@ class MainActivity : Activity() {
                 right = safe.right
             } else {
                 @Suppress("DEPRECATION")
-                val safeCutout = if (Build.VERSION.SDK_INT >= 28) {
-                    insets.displayCutout?.let { Triple(it.safeInsetLeft, it.safeInsetTop, it.safeInsetRight) }
-                } else null
-                @Suppress("DEPRECATION")
-                left = maxOf(insets.stableInsetLeft, safeCutout?.first ?: 0)
-                @Suppress("DEPRECATION")
-                top = maxOf(insets.stableInsetTop, safeCutout?.second ?: 0)
-                @Suppress("DEPRECATION")
-                right = maxOf(insets.stableInsetRight, safeCutout?.third ?: 0)
+                if (Build.VERSION.SDK_INT >= 28) {
+                    val cutout = insets.displayCutout
+                    left = maxOf(insets.stableInsetLeft, cutout?.safeInsetLeft ?: 0)
+                    top = maxOf(insets.stableInsetTop, cutout?.safeInsetTop ?: 0)
+                    right = maxOf(insets.stableInsetRight, cutout?.safeInsetRight ?: 0)
+                } else {
+                    left = insets.stableInsetLeft
+                    top = insets.stableInsetTop
+                    right = insets.stableInsetRight
+                }
             }
             val cfg = resources.configuration
             val widthPx = container.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
@@ -3350,7 +3297,7 @@ class MainActivity : Activity() {
         if (isExternal || viewerPics.isEmpty()) {
             counter.text = ""
         } else {
-            counter.text = getString(R.string.page_counter, viewerIndex + 1, viewerPics.size)
+            counter.text = java.lang.String.format(java.util.Locale.US, S.PAGE_COUNTER, viewerIndex + 1, viewerPics.size)
         }
     }
 
@@ -3554,7 +3501,7 @@ class MainActivity : Activity() {
         if (destinations.isEmpty()) {
             body.removeAllViews()
             pickerRows.clear()
-            val empty = pickerEmptyView ?: ui.status(MiniStatus.EMPTY, getString(R.string.no_destination_albums))
+            val empty = pickerEmptyView ?: ui.status(MiniStatus.EMPTY, s(S.NO_DESTINATION_ALBUMS))
                 .also { pickerEmptyView = it }
             body.addView(empty)
             return
@@ -3587,7 +3534,7 @@ class MainActivity : Activity() {
         if (albums.isEmpty()) {
             body.removeAllViews()
             selectRows.clear()
-            val empty = selectEmptyView ?: ui.status(MiniStatus.EMPTY, getString(R.string.no_albums))
+            val empty = selectEmptyView ?: ui.status(MiniStatus.EMPTY, s(S.NO_ALBUMS))
                 .also { selectEmptyView = it }
             body.addView(empty)
             return
@@ -3622,7 +3569,7 @@ class MainActivity : Activity() {
         page = Page.PICK_ALBUM
         val currentFolder = viewerPics.getOrNull(viewerIndex)?.folder
         val scaffold = ui.scrollPage(
-            title = getString(R.string.choose_destination_album),
+            title = s(S.CHOOSE_DESTINATION_ALBUM),
             leadingAction = backButton(),
         )
         pickerScroll = scaffold.scroll
@@ -3632,7 +3579,7 @@ class MainActivity : Activity() {
         val filtered = albums.filterKeys { pendingFileOp != PhotoAction.MOVE || it != currentFolder }
         val destinations = sortAlbums(filtered, albumSortMode, pinnedAlbums())
         if (destinations.isEmpty()) {
-            val empty = ui.status(MiniStatus.EMPTY, getString(R.string.no_destination_albums))
+            val empty = ui.status(MiniStatus.EMPTY, s(S.NO_DESTINATION_ALBUMS))
             pickerEmptyView = empty
             scaffold.body.addView(empty)
         } else {
@@ -3681,7 +3628,7 @@ class MainActivity : Activity() {
                 check(op == PhotoAction.COPY || op == PhotoAction.MOVE)
                 val srcName = mediaOps.resolveDisplayName(srcPath)
                 val dest = mediaOps.copy(targetFolder, srcPath, srcName)
-                    ?: throw IOException(getString(R.string.file_write_failed))
+                    ?: throw IOException(s(S.FILE_WRITE_FAILED))
                 copiedPic = dest
                 when {
                     op == PhotoAction.COPY -> FileOpResult.COPIED
@@ -3697,10 +3644,10 @@ class MainActivity : Activity() {
             runOnUiThread {
                 photoFileOpInProgress = false
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val albumLabel = File(targetFolder).name.ifBlank { getString(R.string.storage) }
+                val albumLabel = File(targetFolder).name.ifBlank { s(S.STORAGE) }
                 when (result) {
                     FileOpResult.COPIED -> {
-                        toast(getString(R.string.copied_to_album, albumLabel))
+                        toast(s(S.COPIED_TO_ALBUM, albumLabel))
                         if (copiedPic != null) {
                             applyAlbumPhotoMutation(addedPic = copiedPic)
                         } else {
@@ -3711,7 +3658,7 @@ class MainActivity : Activity() {
                         }
                     }
                     FileOpResult.MOVED -> {
-                        toast(getString(R.string.moved_to_album, albumLabel))
+                        toast(s(S.MOVED_TO_ALBUM, albumLabel))
                         if (isExternal) {
                             finish()
                         } else {
@@ -3724,7 +3671,7 @@ class MainActivity : Activity() {
                         }
                     }
                     FileOpResult.SOURCE_DELETE_FAILED -> {
-                        toast(getString(R.string.move_source_delete_failed))
+                        toast(s(S.MOVE_SOURCE_DELETE_FAILED))
                         if (copiedPic != null) {
                             applyAlbumPhotoMutation(addedPic = copiedPic)
                         } else {
@@ -3735,8 +3682,8 @@ class MainActivity : Activity() {
                         }
                     }
                     FileOpResult.FAILED -> {
-                        val message = if (op == PhotoAction.COPY) R.string.copy_failed else R.string.move_failed
-                        toast(getString(message, errorDetails ?: getString(R.string.unknown_error)))
+                        val message = if (op == PhotoAction.COPY) S.COPY_FAILED else S.MOVE_FAILED
+                        toast(s(message, errorDetails ?: s(S.UNKNOWN_ERROR)))
                         if (page == Page.PICK_ALBUM || page == Page.ACTIONS) {
                             returnToViewer(invalidateCache = false)
                         }
@@ -3789,7 +3736,7 @@ class MainActivity : Activity() {
         page = Page.SELECT_ALBUMS
         val currentSel = homeSelectedFolders().toMutableSet()
         val scaffold = ui.scrollPage(
-            title = getString(R.string.choose_home_albums),
+            title = s(S.CHOOSE_HOME_ALBUMS),
             leadingAction = backButton(),
         )
         selectScroll = scaffold.scroll
@@ -3797,7 +3744,7 @@ class MainActivity : Activity() {
         selectRows.clear()
         selectEmptyView = null
         if (albums.isEmpty()) {
-            val empty = ui.status(MiniStatus.EMPTY, getString(R.string.no_albums))
+            val empty = ui.status(MiniStatus.EMPTY, s(S.NO_ALBUMS))
             selectEmptyView = empty
             scaffold.body.addView(empty)
         }
@@ -3812,7 +3759,7 @@ class MainActivity : Activity() {
     private fun setAsCover() {
         val pic = viewerPics.getOrNull(viewerIndex) ?: return
         coverPrefs.edit().putString(pic.folder, pic.path).apply()
-        toast(getString(R.string.cover_set))
+        toast(s(S.COVER_SET))
     }
 
     private fun getCoverPath(folder: String): String? = coverPrefs.getString(folder, null)
@@ -4017,22 +3964,22 @@ class MainActivity : Activity() {
         val actionView = stableRoot.getChildAt(0) ?: return
         val openedIntent = intent
         val lastDot = currentName.lastIndexOf('.')
-        val input = ui.textField(initialText = currentName, hint = getString(R.string.photo_name)).apply {
+        val input = ui.textField(initialText = currentName, hint = s(S.PHOTO_NAME)).apply {
             if (lastDot > 0) setSelection(0, lastDot) else selectAll()
         }
         var dialogRef: Dialog? = null
         dialogRef = showMiniDialog(
-            title = R.string.action_rename,
+            title = S.ACTION_RENAME,
             content = input,
             actions = listOf(
-                MiniAction(getString(R.string.action_rename), MiniButtonStyle.PRIMARY, dismissOnClick = false) {
+                MiniAction(s(S.ACTION_RENAME), MiniButtonStyle.PRIMARY, dismissOnClick = false) {
                     val trimmed = input.text.toString().trim()
                     when {
                         trimmed == currentName -> dialogRef?.dismiss()
                         else -> {
                             val target = photoVisibilityFiles.renameTarget(path, trimmed)
                             if (target == null) {
-                                input.error = getString(R.string.invalid_photo_name)
+                                input.error = s(S.INVALID_PHOTO_NAME)
                             } else {
                                 dialogRef?.dismiss()
                                 runPhotoRename(target, list, index, pic, actionView, openedIntent)
@@ -4040,7 +3987,7 @@ class MainActivity : Activity() {
                         }
                     }
                 },
-                MiniAction(getString(R.string.cancel), MiniButtonStyle.SECONDARY) {},
+                MiniAction(s(S.CANCEL), MiniButtonStyle.SECONDARY) {},
             ),
         )
     }
@@ -4076,14 +4023,14 @@ class MainActivity : Activity() {
                         val wasHidden = target.source.name.startsWith('.')
                         val isHidden = target.destination.name.startsWith('.')
                         val messageRes = when {
-                            !wasHidden && isHidden -> R.string.photo_renamed_hidden
-                            wasHidden && !isHidden -> R.string.photo_renamed_published
-                            else -> R.string.photo_renamed
+                            !wasHidden && isHidden -> S.PHOTO_RENAMED_HIDDEN
+                            wasHidden && !isHidden -> S.PHOTO_RENAMED_PUBLISHED
+                            else -> S.PHOTO_RENAMED
                         }
-                        toast(getString(messageRes))
+                        toast(s(messageRes))
                     }
-                    PhotoVisibilityResult.CONFLICT -> toast(getString(R.string.photo_visibility_conflict))
-                    PhotoVisibilityResult.FAILED -> toast(getString(R.string.photo_rename_failed))
+                    PhotoVisibilityResult.CONFLICT -> toast(s(S.PHOTO_VISIBILITY_CONFLICT))
+                    PhotoVisibilityResult.FAILED -> toast(s(S.PHOTO_RENAME_FAILED))
                 }
             }
             result?.photo?.let { updated ->
@@ -4120,10 +4067,10 @@ class MainActivity : Activity() {
                             val oldPath = File(updated.folder, target.source.name).path
                             updatePhotoVisibilitySnapshot(oldPath, updated, result.keepEmptyAlbum)
                             reconcilePhotoVisibilityViewer(oldPath, updated, openedIntent, stillAtTarget())
-                            toast(getString(if (hide) R.string.photo_hidden else R.string.photo_published))
+                            toast(s(if (hide) S.PHOTO_HIDDEN else S.PHOTO_PUBLISHED))
                         }
-                        PhotoVisibilityResult.CONFLICT -> toast(getString(R.string.photo_visibility_conflict))
-                        PhotoVisibilityResult.FAILED -> toast(getString(R.string.photo_visibility_failed))
+                        PhotoVisibilityResult.CONFLICT -> toast(s(S.PHOTO_VISIBILITY_CONFLICT))
+                        PhotoVisibilityResult.FAILED -> toast(s(S.PHOTO_VISIBILITY_FAILED))
                     }
                 }
                 result?.photo?.let { updated ->
@@ -4143,7 +4090,7 @@ class MainActivity : Activity() {
         val savedProgress = decodeMangaProgress(mangaProgressPrefs.getString(updated.folder, null))
         if (savedProgress?.pagePath == oldPath) {
             mangaProgressPrefs.edit()
-                .putString(updated.folder, encodeMangaProgress(savedProgress.copy(pagePath = updated.path)))
+                .putString(updated.folder, encodeMangaProgress(MangaReadingProgress(updated.path, savedProgress.pageIndex, savedProgress.pageOffsetRatio)))
                 .apply()
         }
         coverCache.remove(oldPath)
@@ -4196,7 +4143,9 @@ class MainActivity : Activity() {
         if (visible && selected) {
             viewerUri = Uri.fromFile(File(updated.path))
             viewer?.contentDescription = File(updated.path).name
-            currentPhotoPreview = currentPhotoPreview?.let { it.copy(key = it.key.copy(path = updated.path)) }
+            currentPhotoPreview = currentPhotoPreview?.let { p ->
+                ActivePhotoPreview(p.photo, ViewerPreviewKey(updated.path, p.key.modified, p.key.size, p.key.width, p.key.height), p.metadata, p.drawable, p.canPromote)
+            }
         }
         if (page == Page.VIEWER || page == Page.ACTIONS) {
             val manga = mangaViewer
@@ -4284,12 +4233,12 @@ class MainActivity : Activity() {
         val targetFolder = targetPic.folder
         val cap = mediaOps.deleteCapability(targetPath)
         if (cap == ExternalDeleteCapability.UNSUPPORTED_READ_ONLY || cap == ExternalDeleteCapability.UNSAFE) {
-            toast(getString(R.string.delete_unsupported_readonly))
+            toast(s(S.DELETE_UNSUPPORTED_READONLY))
             return
         }
         val dialog = ui.confirm(
-            getString(R.string.delete_photo_title), getString(R.string.delete_photo_message),
-            getString(R.string.action_delete), getString(R.string.cancel), destructive = true,
+            s(S.DELETE_PHOTO_TITLE), s(S.DELETE_PHOTO_MESSAGE),
+            s(S.ACTION_DELETE), s(S.CANCEL), destructive = true,
         ) {
             if (photoFileOpInProgress || albumEditInProgress || photoVisibilityInProgress) return@confirm
             photoFileOpInProgress = true
@@ -4303,7 +4252,7 @@ class MainActivity : Activity() {
                     when (outcome) {
                         DeleteOutcome.Deleted -> {
                             photoFileOpInProgress = false
-                            toast(getString(R.string.photo_deleted))
+                            toast(s(S.PHOTO_DELETED))
                             if (isExternal) {
                                 MiniHomeExit.finishWithoutTransition(this, removeTask = true)
                             } else {
@@ -4322,12 +4271,12 @@ class MainActivity : Activity() {
                             } catch (_: Exception) {
                                 pendingDeletePic = null
                                 photoFileOpInProgress = false
-                                toast(getString(R.string.photo_delete_failed))
+                                toast(s(S.PHOTO_DELETE_FAILED))
                             }
                         }
                         DeleteOutcome.Failed -> {
                             photoFileOpInProgress = false
-                            toast(getString(R.string.photo_delete_failed))
+                            toast(s(S.PHOTO_DELETE_FAILED))
                         }
                     }
                 }
@@ -4406,7 +4355,7 @@ class MainActivity : Activity() {
     //  UI BUILDERS
     // ══════════════════════════════════════════════════════════════════
 
-    private fun albumName(folder: String): String = File(folder).name.ifBlank { getString(R.string.storage) }
+    private fun albumName(folder: String): String = File(folder).name.ifBlank { s(S.STORAGE) }
 
     private fun coverPath(folder: String, photos: List<Pic>): String? =
         getCoverPath(folder)?.takeIf { saved ->
@@ -4414,13 +4363,13 @@ class MainActivity : Activity() {
                 photos.any { it.path == saved } && File(saved).isFile
         } ?: sortPhotos(photos, photoSortMode).firstOrNull()?.path
 
-    private fun bindAlbumCard(holder: AlbumAdapter.Holder, folder: String, photos: List<Pic>) {
+    private fun bindAlbumCard(holder: AlbumHolder, folder: String, photos: List<Pic>) {
         val card = holder.card
         card.tag = folder
         val title = albumName(folder)
         val open = {
             if (photos.isNotEmpty()) showViewer(sortPhotos(photos, photoSortMode), 0, Page.ALBUMS)
-            else toast(getString(R.string.empty_album))
+            else toast(s(S.EMPTY_ALBUM))
         }
         val longPress = View.OnLongClickListener {
             if (page != Page.ALBUMS || animating || albumEditInProgress || photoFileOpInProgress || photoVisibilityInProgress) {
@@ -4473,9 +4422,9 @@ class MainActivity : Activity() {
         ui.motionSwitchRow(title, checked, change)
 
     private fun crownSensitivityControl(): View = ui.seekRow(
-        getString(R.string.crown_sensitivity), 0..19,
+        s(S.CROWN_SENSITIVITY), 0..19,
         ((crownSensitivity - MIN_CROWN_SENSITIVITY) * 10f).roundToInt().coerceIn(0, 19),
-        valueText = { getString(R.string.crown_sensitivity_percent, (it + 1) * 10) },
+        valueText = { java.lang.String.format(java.util.Locale.US, S.CROWN_SENSITIVITY_PERCENT, (it + 1) * 10) },
     ) { step ->
         prefs.edit().putFloat("crownSensitivity", (step + 1) / 10f).apply()
         crownPages.reset()
@@ -4484,10 +4433,10 @@ class MainActivity : Activity() {
 
     private fun themeCard(): View {
         val modes = listOf(MiniThemeMode.DARK, MiniThemeMode.LIGHT, MiniThemeMode.SYSTEM)
-        val labels = listOf(R.string.theme_dark, R.string.theme_light, R.string.theme_system)
+        val labels = listOf(S.THEME_DARK, S.THEME_LIGHT, S.THEME_SYSTEM)
         val currentIndex = modes.indexOf(themeMode).coerceAtLeast(0)
         return ui.radioGroup(
-            options = labels.map { getString(it) },
+            options = labels.map(::s),
             selectedIndex = currentIndex,
         ) { index ->
             val mode = modes.getOrNull(index) ?: return@radioGroup
@@ -4512,9 +4461,9 @@ class MainActivity : Activity() {
         onCancel: () -> Unit = {},
     ): Dialog {
         val dialog = ui.dialog(
-            title = getString(title),
+            title = s(title),
             content = content,
-            message = messageText ?: message?.let(::getString),
+            message = messageText ?: message?.let(::s),
             actions = actions,
             style = MiniConfirmStyle.CARD,
             canceledOnTouchOutside = false,
@@ -4527,7 +4476,7 @@ class MainActivity : Activity() {
     }
 
     private fun openReleases() {
-        val url = getString(R.string.updates_url)
+        val url = S.UPDATES_URL
         try {
             startActivity(releasesIntent())
         } catch (_: ActivityNotFoundException) {
@@ -4539,30 +4488,28 @@ class MainActivity : Activity() {
 
     private fun showNoBrowserDialog(url: String) {
         showMiniDialog(
-            title = R.string.check_for_updates,
-            messageText = getString(R.string.updates_no_handler, url),
+            title = S.CHECK_FOR_UPDATES,
+            messageText = s(S.UPDATES_NO_HANDLER, url),
             actions = listOf(
-                MiniAction(getString(R.string.copy_address), MiniButtonStyle.PRIMARY) {
-                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.check_for_updates), url))
-                    toast(getString(R.string.copied))
+                MiniAction(s(S.COPY_ADDRESS), MiniButtonStyle.PRIMARY) {
+                    copyToClipboard(s(S.CHECK_FOR_UPDATES), url)
                 },
-                MiniAction(getString(R.string.close), MiniButtonStyle.SECONDARY) {},
+                MiniAction(s(S.CLOSE), MiniButtonStyle.SECONDARY) {},
             ),
         )
     }
 
     private fun newAlbum() {
-        val input = ui.textField(hint = getString(R.string.album_name))
+        val input = ui.textField(hint = s(S.ALBUM_NAME))
         var dialogRef: Dialog? = null
         dialogRef = showMiniDialog(
-            title = R.string.new_album,
+            title = S.NEW_ALBUM,
             content = input,
             actions = listOf(
-                MiniAction(getString(R.string.create), MiniButtonStyle.PRIMARY, dismissOnClick = false) {
+                MiniAction(s(S.CREATE), MiniButtonStyle.PRIMARY, dismissOnClick = false) {
                     val name = input.text.toString().trim()
                     if (!validAlbumFolderName(name)) {
-                        input.error = getString(R.string.invalid_album_name)
+                        input.error = s(S.INVALID_ALBUM_NAME)
                         return@MiniAction
                     }
                     dialogRef?.dismiss()
@@ -4570,7 +4517,7 @@ class MainActivity : Activity() {
                     AppExecutors.submitWrite {
                         val outcome = try {
                             if (!dir.mkdirs()) {
-                                if (dir.exists()) R.string.album_exists else R.string.album_create_failed
+                                if (dir.exists()) S.ALBUM_EXISTS else S.ALBUM_CREATE_FAILED
                             } else {
                                 resources.openRawResource(R.raw.minipic_gallery_signature).use { ins ->
                                     File(dir, SIGNATURE).outputStream().use { ins.copyTo(it) }
@@ -4578,16 +4525,16 @@ class MainActivity : Activity() {
                                 null
                             }
                         } catch (_: Exception) {
-                            R.string.album_create_failed
+                            S.ALBUM_CREATE_FAILED
                         }
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
-                            if (outcome != null) toast(getString(outcome))
+                            if (outcome != null) toast(s(outcome))
                             scan()
                         }
                     }
                 },
-                MiniAction(getString(R.string.cancel), MiniButtonStyle.SECONDARY) {},
+                MiniAction(s(S.CANCEL), MiniButtonStyle.SECONDARY) {},
             ),
         )
     }

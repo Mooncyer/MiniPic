@@ -23,7 +23,7 @@ import java.net.URI
 import java.util.Locale
 
 private const val DEFAULT_TRANSFER_NAME = "image.jpg"
-private val EXTERNAL_IMAGE_MEDIA_PATH = Regex("^/external/images/media/([0-9]+)$")
+private const val EXTERNAL_IMAGE_MEDIA_PREFIX = "/external/images/media/"
 
 /** Extract a single safe filename from untrusted provider metadata without path traversal. */
 internal fun sanitizeTransferFileName(raw: String?): String {
@@ -79,8 +79,11 @@ internal fun externalImageMediaId(uriString: String): Long? {
     return try {
         val parsed = URI(uriString)
         if (parsed.scheme != "content" || parsed.authority != "media") return null
-        val match = EXTERNAL_IMAGE_MEDIA_PATH.matchEntire(parsed.rawPath.orEmpty()) ?: return null
-        match.groupValues[1].toLongOrNull()?.takeIf { it > 0L }
+        val rawPath = parsed.rawPath.orEmpty()
+        if (!rawPath.startsWith(EXTERNAL_IMAGE_MEDIA_PREFIX)) return null
+        val idPart = rawPath.substring(EXTERNAL_IMAGE_MEDIA_PREFIX.length)
+        if (idPart.isEmpty() || idPart.any { it !in '0'..'9' }) return null
+        idPart.toLongOrNull()?.takeIf { it > 0L }
     } catch (_: Exception) {
         null
     }
@@ -166,20 +169,22 @@ internal class MediaOperations(
 ) {
     private val resolver get() = context.contentResolver
 
-    private fun privateAppDirs(): List<File> = buildList {
+    private fun privateAppDirs(): List<File> {
+        val dirs = ArrayList<File>(8)
         context.filesDir?.let { files ->
-            add(files)
-            files.parentFile?.let(::add)
+            dirs.add(files)
+            files.parentFile?.let(dirs::add)
         }
-        context.cacheDir?.let(::add)
-        context.codeCacheDir?.let(::add)
-        context.noBackupFilesDir?.let(::add)
+        context.cacheDir?.let(dirs::add)
+        context.codeCacheDir?.let(dirs::add)
+        context.noBackupFilesDir?.let(dirs::add)
         if (Build.VERSION.SDK_INT >= 24) {
-            context.dataDir?.let(::add)
+            context.dataDir?.let(dirs::add)
         }
-        context.externalCacheDir?.let(::add)
-        context.getExternalFilesDir(null)?.let(::add)
-    }.distinct()
+        context.externalCacheDir?.let(dirs::add)
+        context.getExternalFilesDir(null)?.let(dirs::add)
+        return dirs.distinct()
+    }
 
     fun isAllowedFileUri(uri: Uri): Boolean {
         if (uri.scheme != "file") return true
@@ -252,16 +257,16 @@ internal class MediaOperations(
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
                 inserted = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IOException(context.getString(R.string.destination_create_image_failed))
+                    ?: throw IOException(context.s(S.DESTINATION_CREATE_IMAGE_FAILED))
                 val output = resolver.openOutputStream(inserted, "w")
-                    ?: throw IOException(context.getString(R.string.destination_open_image_failed))
+                    ?: throw IOException(context.s(S.DESTINATION_OPEN_IMAGE_FAILED))
                 val copied = source.use { input -> output.use { input.copyTo(it, 64 * 1024) } }
                 if (copied <= 0L || (expectedLength != null && copied != expectedLength)) {
-                    throw IOException(context.getString(R.string.destination_size_mismatch))
+                    throw IOException(context.s(S.DESTINATION_SIZE_MISMATCH))
                 }
                 val committed = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                 if (resolver.update(inserted, committed, null, null) <= 0) {
-                    throw IOException(context.getString(R.string.destination_commit_failed))
+                    throw IOException(context.s(S.DESTINATION_COMMIT_FAILED))
                 }
                 val destFile = File(albumFolder, safeName)
                 val modified = destFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
@@ -278,11 +283,11 @@ internal class MediaOperations(
         return try {
             val dir = File(albumFolder)
             if (!dir.isDirectory && !dir.mkdirs()) {
-                throw IOException(context.getString(R.string.destination_create_album_failed))
+                throw IOException(context.s(S.DESTINATION_CREATE_ALBUM_FAILED))
             }
             val destination = resolveDestName(dir, safeRequestedName)
             if (!isWithinDirectory(dir, destination)) {
-                throw IOException(context.getString(R.string.destination_write_failed))
+                throw IOException(context.s(S.DESTINATION_WRITE_FAILED))
             }
             val temp = File(dir, ".${destination.name}.${System.nanoTime()}.tmp")
             tempFile = temp
@@ -296,7 +301,7 @@ internal class MediaOperations(
             if (copied <= 0L || temp.length() != copied ||
                 (expectedLength != null && copied != expectedLength) || !temp.renameTo(destination)
             ) {
-                throw IOException(context.getString(R.string.destination_write_failed))
+                throw IOException(context.s(S.DESTINATION_WRITE_FAILED))
             }
             notifyMediaScanner(destination.absolutePath)
             Pic(destination.absolutePath, dir.absolutePath, destination.lastModified(), copied)
@@ -395,9 +400,9 @@ internal class MediaOperations(
 
     fun notifyMediaScanner(vararg paths: String) {
         if (paths.isEmpty()) return
-        runCatching {
+        try {
             MediaScannerConnection.scanFile(context.applicationContext, paths, null, null)
-        }
+        } catch (_: Exception) {}
     }
 
     private fun pathToRelative(path: String): String? {

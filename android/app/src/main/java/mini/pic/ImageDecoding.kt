@@ -14,22 +14,21 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
-import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-data class DetailRequest(
+class DetailRequest(
     val token: Long,
     val sourceRect: Rect,
     val sample: Int,
 )
 
-data class ImageMetadata(
+class ImageMetadata(
     val width: Int,
     val height: Int,
-    val orientation: Int = ExifInterface.ORIENTATION_NORMAL,
+    val orientation: Int = EXIF_ORIENTATION_NORMAL,
 )
 
 internal class ImageDecoderHelper(
@@ -44,26 +43,12 @@ internal class ImageDecoderHelper(
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             if (filePath != null && File(filePath).isFile) {
                 BitmapFactory.decodeFile(filePath, bounds)
-                val orientation = try {
-                    ExifInterface(filePath).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-                    )
-                } catch (_: Exception) {
-                    ExifInterface.ORIENTATION_NORMAL
-                }
+                val orientation = ExifOrientation.read(filePath)
                 ImageMetadata(bounds.outWidth.coerceAtLeast(1), bounds.outHeight.coerceAtLeast(1), orientation)
             } else {
                 openImageStream(uri)?.use { input ->
                     BitmapFactory.decodeStream(input, null, bounds)
-                    val orientation = try {
-                        openImageStream(uri)?.use { stream ->
-                            ExifInterface(stream).getAttributeInt(
-                                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-                            )
-                        } ?: ExifInterface.ORIENTATION_NORMAL
-                    } catch (_: Exception) {
-                        ExifInterface.ORIENTATION_NORMAL
-                    }
+                    val orientation = openImageStream(uri)?.use(ExifOrientation::read) ?: EXIF_ORIENTATION_NORMAL
                     ImageMetadata(bounds.outWidth.coerceAtLeast(1), bounds.outHeight.coerceAtLeast(1), orientation)
                 } ?: ImageMetadata(1, 1)
             }

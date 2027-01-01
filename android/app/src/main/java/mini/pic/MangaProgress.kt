@@ -1,6 +1,6 @@
 package mini.pic
 
-internal data class MangaReadingProgress(
+internal class MangaReadingProgress(
     val pagePath: String,
     val pageIndex: Int,
     val pageOffsetRatio: Float = 0f,
@@ -42,7 +42,7 @@ internal fun remapMangaProgress(
     destination: String?,
 ): MangaReadingProgress? {
     val newPath = relocatedAlbumPath(progress.pagePath, source, destination) ?: return null
-    return progress.copy(pagePath = newPath)
+    return MangaReadingProgress(newPath, progress.pageIndex, progress.pageOffsetRatio)
 }
 
 internal fun mangaOffsetAfterPageRemoval(

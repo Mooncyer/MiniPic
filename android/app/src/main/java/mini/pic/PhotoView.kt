@@ -16,7 +16,6 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.OverScroller
-import androidx.exifinterface.media.ExifInterface
 import mini.ui.MiniMotion
 import mini.ui.MiniTokens
 import mini.ui.MiniTransitions
@@ -43,7 +42,7 @@ class PhotoView(context: Context) : View(context) {
     private var sourceHeight = 1
     private var rawWidth = 1
     private var rawHeight = 1
-    private var sourceOrientation = ExifInterface.ORIENTATION_NORMAL
+    private var sourceOrientation = EXIF_ORIENTATION_NORMAL
     private var detailEnabled = false
     private var fitScale = 1f
     private var userScale = 1f

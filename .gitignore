@@ -24,7 +24,7 @@ local.properties
 *.apk
 *.aab
 *.zip
-!/android/gradle/miniui-0.2.2-Beta-maven.zip
+!/android/gradle/miniui-0.2.3-Beta-maven.zip
 /dist/
 **/dist/
 /release/

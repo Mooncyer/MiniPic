@@ -229,7 +229,7 @@ internal fun mapRawPointToOriented(
     else -> x to y
 }
 
-internal data class ImageRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+internal class ImageRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
     val width get() = right - left
     val height get() = bottom - top
 }

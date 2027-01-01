@@ -23,7 +23,7 @@ internal enum class SortMode(val prefValue: String) {
 
 internal fun sortPhotos(photos: List<Pic>, mode: SortMode): List<Pic> = when (mode) {
     SortMode.NAME_ASC -> naturalImageOrder(photos)
-    SortMode.NAME_DESC -> naturalImageOrder(photos).asReversed()
+    SortMode.NAME_DESC -> naturalImageOrder(photos).reversed()
     SortMode.MODIFIED_DESC -> photos.sortedWith(
         compareByDescending<Pic> { it.modified }
             .thenComparator { left, right -> naturalFileNameCompare(File(left.path).name, File(right.path).name) }
@@ -94,9 +94,9 @@ internal fun togglePinnedAlbum(current: List<String>, folder: String): List<Stri
     if (folder in current) {
         current.filterNot { it == folder }
     } else {
-        buildList(current.size + 1) {
+        ArrayList<String>(current.size + 1).apply {
             add(folder)
-            current.forEach { if (it != folder) add(it) }
+            for (item in current) if (item != folder) add(item)
         }
     }
 

@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: Existing Git tag and draft release tag (for example 0.2.0)
+        description: Existing Git tag and draft release tag (for example 0.2.2-Beta)
         required: true
         type: string
       release_title:
-        description: Release title (for example MiniPic v0.2.0)
+        description: Release title (for example MiniPic v0.2.2-Beta)
         required: true
         type: string
       source_run_id:
@@ -82,20 +82,15 @@ jobs:
           gh run download "$SOURCE_RUN_ID" -n "$ARTIFACT_NAME" -D "$DL"
           (cd "$DL" && sha256sum -c SHA256SUMS.txt)
 
-          for abi in universal arm64-v8a armeabi-v7a; do
-            cp "$DL/app-${abi}-release.apk" "$OUT/MiniPic-v${TAG_NAME}-${abi}-release.apk"
-          done
-          (cd "$OUT" && sha256sum \
-            "MiniPic-v${TAG_NAME}-arm64-v8a-release.apk" \
-            "MiniPic-v${TAG_NAME}-armeabi-v7a-release.apk" \
-            "MiniPic-v${TAG_NAME}-universal-release.apk" > SHA256SUMS.txt)
+          # Policy: 如无必要，不再提供 ABI 分包；APK 文件命名应形如 MiniPic-v0.2.0.apk（无分包）或 MiniPic-v0.2.0-armeabi-v7a.apk（如有分包）。
+          APK_NAME="MiniPic-v${TAG_NAME}.apk"
+          cp "$DL/app-release.apk" "$OUT/$APK_NAME"
+          (cd "$OUT" && sha256sum "$APK_NAME" > SHA256SUMS.txt)
           (cd "$OUT" && sha256sum -c SHA256SUMS.txt)
           cat "$OUT/SHA256SUMS.txt"
 
           gh release upload "$TAG_NAME" --clobber \
-            "$OUT/MiniPic-v${TAG_NAME}-universal-release.apk" \
-            "$OUT/MiniPic-v${TAG_NAME}-arm64-v8a-release.apk" \
-            "$OUT/MiniPic-v${TAG_NAME}-armeabi-v7a-release.apk" \
+            "$OUT/$APK_NAME" \
             "$OUT/SHA256SUMS.txt" \
             "$OUT/RELEASE_NOTES.md"
 

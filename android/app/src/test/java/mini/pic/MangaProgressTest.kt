@@ -33,9 +33,15 @@ class MangaProgressTest {
         assertEquals(1 to 0f, resolveMangaRestore(pages, saved))
     }
 
+    private fun assertProgressEquals(expected: MangaReadingProgress, actual: MangaReadingProgress?) {
+        assertEquals(expected.pagePath, actual?.pagePath)
+        assertEquals(expected.pageIndex, actual?.pageIndex)
+        assertEquals(expected.pageOffsetRatio, actual?.pageOffsetRatio ?: Float.NaN, 0f)
+    }
+
     @Test fun encodeDecodeRoundTripsUnicodePathsAndRejectsCorruptValues() {
         val original = MangaReadingProgress("/storage/漫画 2026/第02话.webp", 12, 0.725f)
-        assertEquals(original, decodeMangaProgress(encodeMangaProgress(original)))
+        assertProgressEquals(original, decodeMangaProgress(encodeMangaProgress(original)))
         assertNull(decodeMangaProgress(null))
         assertNull(decodeMangaProgress(""))
         assertNull(decodeMangaProgress("broken"))
@@ -50,11 +56,11 @@ class MangaProgressTest {
         val progress = MangaReadingProgress("$source${File.separator}05.png", 4, 0.35f)
         val sibling = MangaReadingProgress("${source}2${File.separator}05.png", 4, 0.35f)
 
-        assertEquals(
+        assertProgressEquals(
             MangaReadingProgress("$renamed${File.separator}05.png", 4, 0.35f),
             remapMangaProgress(progress, source, renamed),
         )
-        assertEquals(sibling, remapMangaProgress(sibling, source, renamed))
+        assertProgressEquals(sibling, remapMangaProgress(sibling, source, renamed))
         assertNull(remapMangaProgress(progress, source, null))
     }
 
