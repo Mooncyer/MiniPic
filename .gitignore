@@ -12,6 +12,7 @@ keystore.properties
 **/.gradle/
 **/build/
 **/.cxx/
+**/.kotlin/
 local.properties
 
 # IDE
@@ -23,7 +24,7 @@ local.properties
 *.apk
 *.aab
 *.zip
-!/android/gradle/miniui-0.2.0-Beta-maven.zip
+!/android/gradle/miniui-0.2.2-Beta-maven.zip
 /dist/
 **/dist/
 /release/

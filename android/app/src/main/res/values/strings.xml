@@ -5,14 +5,46 @@
     <string name="settings">Settings</string>
     <string name="storage">Storage</string>
     <string name="gallery_permission_title">Gallery access required</string>
-    <string name="gallery_permission_message">Allow file access to manage albums, or grant read-only access to browse photos.</string>
+    <string name="gallery_permission_message">Allow photo access to browse your gallery. All Files Access is optional for hidden folders and direct folder edits.</string>
     <string name="not_now">Not now</string>
     <string name="browse_only">Browse only</string>
     <string name="full_access">Full access</string>
     <string name="gallery_permission_denied">Gallery access was not granted</string>
     <string name="write_permission_denied">File write access was not granted</string>
     <string name="file_permission_title">File access required</string>
-    <string name="file_permission_message">Allow access to all files to copy, move, or delete photos.</string>
+    <string name="file_permission_message">This action needs All Files Access. Some watches lack that settings page and may need ADB:\n\nadb shell appops set mini.pic MANAGE_EXTERNAL_STORAGE allow</string>
+    <string name="storage_permission_adb_cmd" translatable="false">adb shell appops set mini.pic MANAGE_EXTERNAL_STORAGE allow</string>
+    <string name="storage_status_full">All files access enabled</string>
+    <string name="storage_status_standard">Standard photo access</string>
+    <string name="storage_status_limited">Selected photos access</string>
+    <string name="storage_status_none">Permission required</string>
+    <string name="storage_optional_all_files">All files access (optional)</string>
+    <string name="storage_optional_tip">Only needed for hidden/.nomedia scanning, empty albums, and folder/dotfile edits. Some watches lack the settings page and may need ADB:</string>
+    <string name="copy_command">Copy command</string>
+    <string name="copy_address">Copy URL</string>
+    <string name="copied">Copied</string>
+    <string name="close">Close</string>
+    <string name="delete_unsupported_readonly">Source only granted read-only access; cannot delete or move original</string>
+    <string name="section_language">Language</string>
+    <string name="section_about">About &amp; updates</string>
+    <string name="lang_system">Follow system</string>
+    <string name="lang_zh">简体中文</string>
+    <string name="lang_en" translatable="false">English</string>
+    <string name="motion_enabled">Page transitions</string>
+    <string name="home_swipe_preview">Swipe to home preview</string>
+    <string name="crown_mode_standard">Standard (auto wheel/rotary)</string>
+    <string name="crown_mode_wheel">Vertical wheel (REL_WHEEL)</string>
+    <string name="crown_mode_rotary">Rotary encoder (Wear OS)</string>
+    <string name="crown_mode_standard_short">Standard</string>
+    <string name="crown_mode_wheel_short">Wheel</string>
+    <string name="crown_mode_rotary_short">Rotary</string>
+    <string name="crown_summary">%1$s · %2$d%%</string>
+    <string name="about_version_code">Version %1$s (%2$d)</string>
+    <string name="about_framework">Framework: MiniUI 0.2.2-Beta</string>
+    <string name="about_package">Package: %1$s</string>
+    <string name="about_license">License: AGPL-3.0-only</string>
+    <string name="about_privacy">Zero network · Zero ads · Zero telemetry</string>
+    <string name="updates_url" translatable="false">https://github.com/Mooncyer/MiniPic/releases</string>
     <string name="cancel">Cancel</string>
     <string name="open_settings">Open settings</string>
     <string name="file_permission_hint">Allow file access for MiniPic in system settings</string>
@@ -31,7 +63,7 @@
     <string name="rescan_summary">Refresh local photos</string>
     <string name="check_for_updates">Check for updates</string>
     <string name="check_for_updates_summary">Open the MiniPic releases page</string>
-    <string name="updates_no_handler">No app can open the releases page</string>
+    <string name="updates_no_handler">No app can open the releases page. Visit: %1$s</string>
     <string name="action_copy">Copy</string>
     <string name="action_move">Move</string>
     <string name="action_rename">Rename</string>

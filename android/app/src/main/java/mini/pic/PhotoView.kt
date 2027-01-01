@@ -168,7 +168,7 @@ class PhotoView(context: Context) : View(context) {
         postInvalidateOnAnimation()
     }
 
-    private fun clearDetailBitmap() {
+    internal fun clearDetailBitmap() {
         // Release reference without synchronous recycle() to avoid racing HardwareRenderer frames.
         detailBitmap = null
         detailSource.setEmpty()

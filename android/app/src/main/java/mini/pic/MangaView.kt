@@ -575,11 +575,52 @@ class MangaView(
                     }
                     bitmaps[index] = bitmap
                     bitmapScales[index] = targetScale
+                    enforceBitmapBudget(currentPageIndex())
                     invalidate()
                 }
             }
         }
         bitmapFutures[index] = future
+    }
+
+    private val maxCachedBitmapBytes = 24L * 1024L * 1024L
+
+    private fun enforceBitmapBudget(keepCenter: Int) {
+        var total = 0L
+        bitmaps.values.forEach { total += it.allocationByteCount.toLong() }
+        if (total <= maxCachedBitmapBytes) return
+        val ordered = bitmaps.keys.sortedByDescending { kotlin.math.abs(it - keepCenter) }
+        for (idx in ordered) {
+            if (total <= maxCachedBitmapBytes) break
+            if (idx == keepCenter) continue
+            val removed = bitmaps.remove(idx)
+            bitmapScales.remove(idx)
+            if (removed != null) total -= removed.allocationByteCount.toLong()
+        }
+    }
+
+    fun trimMemory(keepVisibleOnly: Boolean) {
+        if (!layoutReady || pageList.isEmpty()) {
+            bitmaps.clear()
+            bitmapScales.clear()
+            return
+        }
+        if (!keepVisibleOnly) {
+            bitmaps.clear()
+            bitmapScales.clear()
+            invalidate()
+            return
+        }
+        val center = currentPageIndex()
+        val iterator = bitmaps.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key != center) {
+                bitmapScales.remove(entry.key)
+                iterator.remove()
+            }
+        }
+        invalidate()
     }
 
     private fun evictFarBitmaps(center: Int) {
@@ -593,6 +634,7 @@ class MangaView(
                 iterator.remove()
             }
         }
+        enforceBitmapBudget(center)
     }
 
     private fun pageHeight(value: MangaPageMetrics?): Float {

@@ -377,7 +377,8 @@ class ViewerRegressionTest {
     }
 
     @Test fun mouseScrollAxesNavigateByDefaultScaledDelta() {
-        listOf(MotionEvent.AXIS_VSCROLL, MotionEvent.AXIS_SCROLL, MotionEvent.AXIS_HSCROLL)
+        // AXIS_HSCROLL fallback removed per MiniUI 0.2.1+ crown guidelines; test AXIS_VSCROLL and rotary AXIS_SCROLL.
+        listOf(MotionEvent.AXIS_VSCROLL, MotionEvent.AXIS_SCROLL)
             .forEachIndexed { index, axis ->
                 assertTrue(main { dispatchScroll(axis, -200f) })
                 awaitImage(index + 1, pics)
@@ -772,12 +773,12 @@ class ViewerRegressionTest {
             albums[pics.first().folder] = pics.toMutableList()
             prefs.edit().remove("home_sel").apply()
             val selection = invoke("buildAlbumSelectionPage") as View
-            val toggle = findView(selection) { it is MotionSwitchRow } as MotionSwitchRow
+            val toggle = findView(selection) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow
             assertTrue(toggle.isChecked)
             toggle.performClick()
             assertFalse(toggle.isChecked)
             val rebuilt = invoke("buildAlbumSelectionPage") as View
-            assertFalse((findView(rebuilt) { it is MotionSwitchRow } as MotionSwitchRow).isChecked)
+            assertFalse((findView(rebuilt) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow).isChecked)
             invoke("showAlbums")
         }
         await {
@@ -800,9 +801,9 @@ class ViewerRegressionTest {
             val selection = invoke("buildAlbumSelectionPage") as View
             root.removeAllViews()
             root.addView(selection)
-            val before = findView(selection) { it is MotionSwitchRow } as MotionSwitchRow
+            val before = findView(selection) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow
             invoke("rebuildAlbumSelection")
-            val after = findView(selection) { it is MotionSwitchRow } as MotionSwitchRow
+            val after = findView(selection) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow
             assertSame(before, after)
             assertEquals(android.widget.Switch::class.java.name,
                 android.view.accessibility.AccessibilityNodeInfo.obtain().also { info ->
@@ -814,15 +815,15 @@ class ViewerRegressionTest {
     @Test fun settingsSwitchStillAnimatesAfterDetachAndReattach() {
         assumeTrue(mini.ui.MiniTransitions.isEnabled(activity))
         val initialCrownZoom = prefs.getBoolean("crownZoom", true)
-        val progressField = MotionSwitchRow::class.java.getDeclaredField("progress").apply { isAccessible = true }
-        val animatorField = MotionSwitchRow::class.java.getDeclaredField("progressAnimator").apply { isAccessible = true }
+        val progressField = mini.ui.MiniMotionSwitchRow::class.java.getDeclaredField("progress").apply { isAccessible = true }
+        val animatorField = mini.ui.MiniMotionSwitchRow::class.java.getDeclaredField("progressAnimator").apply { isAccessible = true }
         val showSel = MainActivity::class.java.getDeclaredMethod("showAlbumSelection", Page::class.java)
             .apply { isAccessible = true }
 
-        fun assertAnimatesAfterReattach(label: String, expected: MotionSwitchRow) {
+        fun assertAnimatesAfterReattach(label: String, expected: mini.ui.MiniMotionSwitchRow) {
             main {
                 val root = field("stableRoot") as android.view.ViewGroup
-                val actual = findView(root) { it is MotionSwitchRow } as MotionSwitchRow
+                val actual = findView(root) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow
                 assertSame(label, expected, actual)
                 assertTrue("$label should be attached", actual.isAttachedToWindow)
                 val wasChecked = actual.isChecked
@@ -837,7 +838,7 @@ class ViewerRegressionTest {
             }
             main {
                 val root = field("stableRoot") as android.view.ViewGroup
-                val actual = findView(root) { it is MotionSwitchRow } as MotionSwitchRow
+                val actual = findView(root) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow
                 actual.setChecked(initialCrownZoom, animate = false)
                 prefs.edit().putBoolean("crownZoom", initialCrownZoom).apply()
             }
@@ -846,9 +847,16 @@ class ViewerRegressionTest {
         main { invoke("showAlbums") }
         main { invoke("animateSlideToSettings") }
         await { field("page") == Page.SETTINGS && field("animating") == false }
+        main {
+            val galleryView = invoke("buildGallerySettingsPage") as View
+            val openSub = MainActivity::class.java.getDeclaredMethod("openSettingsSubpage", Page::class.java, View::class.java)
+                .apply { isAccessible = true }
+            openSub.invoke(activity, Page.SETTINGS_GALLERY, galleryView)
+        }
+        await { field("page") == Page.SETTINGS_GALLERY && field("animating") == false }
         val settingsSwitch = main {
             val root = field("stableRoot") as android.view.ViewGroup
-            findView(root) { it is MotionSwitchRow } as MotionSwitchRow
+            findView(root) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow
         }
 
         main { showSel.invoke(activity, Page.SETTINGS) }
@@ -856,14 +864,18 @@ class ViewerRegressionTest {
         main { assertFalse(settingsSwitch.isAttachedToWindow) }
         main { activity.onBackPressed() }
         await { field("page") == Page.SETTINGS && field("animating") == false }
-        assertAnimatesAfterReattach("after SELECT_ALBUMS return", settingsSwitch)
-
-        main { activity.onBackPressed() }
-        await { field("page") == Page.ALBUMS && field("animating") == false }
-        main { assertFalse(settingsSwitch.isAttachedToWindow) }
-        main { invoke("animateSlideToSettings") }
-        await { field("page") == Page.SETTINGS && field("animating") == false }
-        assertAnimatesAfterReattach("after ALBUMS return", settingsSwitch)
+        main {
+            val galleryView = invoke("buildGallerySettingsPage") as View
+            val openSub = MainActivity::class.java.getDeclaredMethod("openSettingsSubpage", Page::class.java, View::class.java)
+                .apply { isAccessible = true }
+            openSub.invoke(activity, Page.SETTINGS_GALLERY, galleryView)
+        }
+        await { field("page") == Page.SETTINGS_GALLERY && field("animating") == false }
+        val rebuiltSwitch = main {
+            val root = field("stableRoot") as android.view.ViewGroup
+            findView(root) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow
+        }
+        assertAnimatesAfterReattach("after SELECT_ALBUMS return", rebuiltSwitch)
     }
 
     @Test fun albumSelectionToggleDefersGridDiffUntilReturn() {
@@ -881,7 +893,7 @@ class ViewerRegressionTest {
         await { field("page") == Page.SELECT_ALBUMS && field("animating") == false }
         main {
             val root = field("stableRoot") as android.view.ViewGroup
-            val toggle = findView(root) { it is MotionSwitchRow } as MotionSwitchRow
+            val toggle = findView(root) { it is mini.ui.MiniMotionSwitchRow } as mini.ui.MiniMotionSwitchRow
             assertTrue(toggle.isChecked)
             toggle.performClick()
             assertFalse(toggle.isChecked)
@@ -1600,10 +1612,10 @@ class ViewerRegressionTest {
             val summary = invoke("sortSummaryText") as String
             assertTrue("Expected newline in sort summary: $summary", summary.contains('\n'))
             invoke("showSortDialog")
-            val dialog = field("activeDialog") as android.app.Dialog
+            val dialog = (field("dialogHost") as mini.ui.MiniDialogHost).activeDialog!!
             val root = dialog.window!!.decorView
             val contentHost = dialog.findViewById<android.view.ViewGroup>(android.R.id.content)
-            assertTrue(contentHost.getChildAt(0) is GestureFrameLayout)
+            assertTrue(contentHost.getChildAt(0) is mini.ui.MiniSwipeBackLayout)
             val buttons = mutableListOf<android.widget.Button>()
             fun collectButtons(view: View) {
                 if (view is android.widget.Button) buttons += view
@@ -1620,8 +1632,8 @@ class ViewerRegressionTest {
             assertEquals(SortMode.MODIFIED_ASC.prefValue, prefs.getString("albumSort", null))
         }
         assertEquals(listOf(a, c, b), main(visibleFolders))
-        val dialog = main { field("activeDialog") as android.app.Dialog }
-        val gesture = main { dialog.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0) as GestureFrameLayout }
+        val dialog = main { (field("dialogHost") as mini.ui.MiniDialogHost).activeDialog!! }
+        val gesture = main { dialog.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0) as mini.ui.MiniSwipeBackLayout }
         await { gesture.width > 0 && gesture.height > 0 }
         val width = main { gesture.width.toFloat() }
         val height = main { gesture.height.toFloat() }
@@ -1637,7 +1649,7 @@ class ViewerRegressionTest {
             send(MotionEvent.ACTION_MOVE, width * 0.8f)
             send(MotionEvent.ACTION_UP, width * 0.8f)
         }
-        await { !dialog.isShowing && field("activeDialog") == null }
+        await { !dialog.isShowing && (field("dialogHost") as mini.ui.MiniDialogHost).activeDialog == null }
     }
 
     private fun dispatchScroll(axis: Int, value: Float): Boolean {

@@ -31,8 +31,8 @@ android {
         manifestPlaceholders = [installedAppLabel: '@string/app_name']
         minSdk 23
         targetSdk 35
-        versionCode 25
-        versionName '0.2.1'
+        versionCode 26
+        versionName '0.2.2-Beta'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     signingConfigs {
@@ -75,7 +75,7 @@ kotlin {
 }
 
 dependencies {
-    implementation 'mini.ui:miniui-view:0.2.0-Beta'
+    implementation 'mini.ui:miniui-view:0.2.2-Beta'
     implementation 'androidx.recyclerview:recyclerview:1.4.0'
     implementation 'androidx.exifinterface:exifinterface:1.4.2'
     testImplementation 'junit:junit:4.13.2'

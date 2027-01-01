@@ -1,11 +1,17 @@
 package mini.pic
 
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.IntentSender
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -77,6 +83,69 @@ internal fun externalImageMediaId(uriString: String): Long? {
         match.groupValues[1].toLongOrNull()?.takeIf { it > 0L }
     } catch (_: Exception) {
         null
+    }
+}
+
+internal enum class ExternalDeleteCapability {
+    MEDIA_STORE,
+    SAF_DELETE,
+    DIRECT_FILE,
+    UNSUPPORTED_READ_ONLY,
+    UNSAFE,
+}
+
+internal sealed class DeleteOutcome {
+    data object Deleted : DeleteOutcome()
+    data class NeedsConfirmation(val intentSender: IntentSender) : DeleteOutcome()
+    data object Failed : DeleteOutcome()
+}
+
+internal fun isExternalDeleteCapable(
+    context: Context,
+    path: String,
+    privateDirs: List<File>,
+): ExternalDeleteCapability {
+    val parsed = Uri.parse(path)
+    return when (parsed.scheme?.lowercase(Locale.ROOT)) {
+        "content" -> {
+            if (externalImageMediaId(path) != null) return ExternalDeleteCapability.MEDIA_STORE
+            if (DocumentsContract.isDocumentUri(context, parsed)) {
+                val hasWrite = context.checkUriPermission(
+                    parsed,
+                    Process.myPid(),
+                    Process.myUid(),
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                ) == PackageManager.PERMISSION_GRANTED ||
+                    context.contentResolver.persistedUriPermissions.any { it.uri == parsed && it.isWritePermission }
+                val supportsDelete = try {
+                    context.contentResolver.query(
+                        parsed,
+                        arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                        null,
+                        null,
+                        null,
+                    )?.use { cursor ->
+                        cursor.moveToFirst() && !cursor.isNull(0) &&
+                            (cursor.getInt(0) and DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0
+                    } ?: false
+                } catch (_: Exception) {
+                    false
+                }
+                return if (hasWrite && supportsDelete) ExternalDeleteCapability.SAF_DELETE
+                else ExternalDeleteCapability.UNSUPPORTED_READ_ONLY
+            }
+            ExternalDeleteCapability.UNSUPPORTED_READ_ONLY
+        }
+        "file", null -> {
+            val filePath = if (parsed.scheme == "file") {
+                if (!parsed.authority.isNullOrEmpty()) return ExternalDeleteCapability.UNSAFE
+                parsed.path ?: return ExternalDeleteCapability.UNSAFE
+            } else path
+            val file = File(filePath)
+            if (isUnderPrivateAppDir(file, privateDirs)) return ExternalDeleteCapability.UNSAFE
+            ExternalDeleteCapability.DIRECT_FILE
+        }
+        else -> ExternalDeleteCapability.UNSAFE
     }
 }
 
@@ -238,54 +307,91 @@ internal class MediaOperations(
         }
     }
 
-    /** Delete via MediaStore content URI when possible, with strict external image matching. */
-    fun delete(path: String): Boolean {
-        val mediaUri = fileToMediaUri(path)
+    fun deleteCapability(path: String): ExternalDeleteCapability =
+        isExternalDeleteCapable(context, path, privateAppDirs())
+
+    /**
+     * Delete via MediaStore consent (API 29 RecoverableSecurityException / API 30+ createDeleteRequest),
+     * SAF DocumentsContract.deleteDocument (preserving tree authority), or permitted raw File delete.
+     */
+    fun deleteWithOutcome(path: String): DeleteOutcome {
+        val mediaUri = fileToMediaUri(path) ?: externalImageMediaId(path)?.let {
+            ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it)
+        }
         if (mediaUri != null) {
-            try { if (resolver.delete(mediaUri, null, null) > 0) return true } catch (_: Exception) {}
+            try {
+                if (resolver.delete(mediaUri, null, null) > 0) return DeleteOutcome.Deleted
+            } catch (sec: SecurityException) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    try {
+                        val pending = MediaStore.createDeleteRequest(resolver, listOf(mediaUri))
+                        return DeleteOutcome.NeedsConfirmation(pending.intentSender)
+                    } catch (_: Exception) {}
+                } else if (Build.VERSION.SDK_INT == 29 && sec is RecoverableSecurityException) {
+                    return DeleteOutcome.NeedsConfirmation(sec.userAction.actionIntent.intentSender)
+                }
+                return DeleteOutcome.Failed
+            } catch (_: Exception) {
+                // Fall through to SAF/raw checks below when not deleted via MediaStore.
+            }
         }
         if (path.startsWith("content:")) {
             val parsed = Uri.parse(path)
-            externalImageMediaId(path)?.let { id ->
-                try {
-                    val msUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                    if (resolver.delete(msUri, null, null) > 0) return true
-                } catch (_: Exception) {}
-            }
-            try {
-                if (DocumentsContract.isDocumentUri(context, parsed)) {
-                    val deleteUri = DocumentsContract.buildDocumentUri(
-                        parsed.authority, DocumentsContract.getDocumentId(parsed)
-                    )
-                    if (resolver.delete(deleteUri, null, null) > 0) return true
+            if (DocumentsContract.isDocumentUri(context, parsed)) {
+                return try {
+                    if (DocumentsContract.deleteDocument(resolver, parsed)) DeleteOutcome.Deleted
+                    else DeleteOutcome.Failed
+                } catch (_: Exception) {
+                    DeleteOutcome.Failed
                 }
-            } catch (_: Exception) {}
-            try {
-                if (resolver.delete(parsed, null, null) > 0) return true
-            } catch (_: Exception) {}
-            return false
+            }
+            return try {
+                if (resolver.delete(parsed, null, null) > 0) DeleteOutcome.Deleted else DeleteOutcome.Failed
+            } catch (_: Exception) {
+                DeleteOutcome.Failed
+            }
         }
         val parsed = Uri.parse(path)
         val filePath = when (parsed.scheme) {
-            "file" -> if (!isAllowedFileUri(parsed)) return false else parsed.path ?: return false
+            "file" -> if (!isAllowedFileUri(parsed)) return DeleteOutcome.Failed else parsed.path ?: return DeleteOutcome.Failed
             null -> path
-            else -> return false
+            else -> return DeleteOutcome.Failed
         }
         if (filePath != path) {
             fileToMediaUri(filePath)?.let { fileUri ->
-                try { if (resolver.delete(fileUri, null, null) > 0) return true } catch (_: Exception) {}
+                try {
+                    if (resolver.delete(fileUri, null, null) > 0) return DeleteOutcome.Deleted
+                } catch (sec: SecurityException) {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        try {
+                            val pending = MediaStore.createDeleteRequest(resolver, listOf(fileUri))
+                            return DeleteOutcome.NeedsConfirmation(pending.intentSender)
+                        } catch (_: Exception) {}
+                    } else if (Build.VERSION.SDK_INT == 29 && sec is RecoverableSecurityException) {
+                        return DeleteOutcome.NeedsConfirmation(sec.userAction.actionIntent.intentSender)
+                    }
+                } catch (_: Exception) {}
             }
         }
         val file = File(filePath)
-        if (isUnderPrivateAppDir(file, privateAppDirs())) return false
+        if (isUnderPrivateAppDir(file, privateAppDirs())) return DeleteOutcome.Failed
+        val canRawDelete = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+        if (!canRawDelete) return DeleteOutcome.Failed
         return try {
             val deleted = file.isFile && file.delete()
-            if (deleted) notifyMediaScanner(file.absolutePath)
-            deleted
+            if (deleted) {
+                notifyMediaScanner(file.absolutePath)
+                DeleteOutcome.Deleted
+            } else {
+                DeleteOutcome.Failed
+            }
         } catch (_: Exception) {
-            false
+            DeleteOutcome.Failed
         }
     }
+
+    /** Convenience boolean delete wrapper used by unit/integration callers. */
+    fun delete(path: String): Boolean = deleteWithOutcome(path) is DeleteOutcome.Deleted
 
     fun notifyMediaScanner(vararg paths: String) {
         if (paths.isEmpty()) return

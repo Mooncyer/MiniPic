@@ -10,8 +10,8 @@ plugins {
 }
 
 // Verify and extract the bundled MiniUI Maven publication into Gradle's project cache.
-def archive = file('gradle/miniui-0.2.0-Beta-maven.zip')
-def expectedDigest = '857b8f1199265dcbe87083f09b31bfb967a38614ff8f52101889162591b590c0'
+def archive = file('gradle/miniui-0.2.2-Beta-maven.zip')
+def expectedDigest = 'fb2c040cfdb26fe1a62740c243f9a7aec44857941e2d4e61111c9c731543461c'
 if (!archive.isFile()) {
     throw new GradleException("Missing MiniUI Maven archive: ${archive}")
 }

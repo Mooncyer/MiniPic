@@ -53,6 +53,13 @@ internal class GalleryCache(
         }
     }
 
+    fun cleanupOrphanedTemp() {
+        try {
+            val tmpFile = File(directory, "$ALBUM_CACHE_FILE.tmp")
+            if (tmpFile.exists()) tmpFile.delete()
+        } catch (_: Exception) {}
+    }
+
     fun load(includeHidden: Boolean): LinkedHashMap<String, MutableList<Pic>> {
         val target = File(directory, ALBUM_CACHE_FILE)
         if (!target.isFile) return linkedMapOf()

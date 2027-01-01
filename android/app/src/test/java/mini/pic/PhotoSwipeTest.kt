@@ -90,15 +90,4 @@ class PhotoSwipeTest {
         swipe.drag(0f, 60f, 60f)
         assertEquals(0, swipe.step(threshold = 36f, velocityY = -220f, flingVelocity = 320f, minFlingDistance = 10f, cancelVelocity = 200f))
     }
-
-    @Test fun edgeSwipeUsesDistanceVelocityAndCancelRules() {
-        assertTrue(shouldTriggerEdgeSwipe(dx = 60f, velocityX = 0f, fromLeft = true, distanceThreshold = 48f, flingVelocity = 320f, minFlingDistance = 12f, cancelVelocity = 200f))
-        assertTrue(shouldTriggerEdgeSwipe(dx = 16f, velocityX = 400f, fromLeft = true, distanceThreshold = 48f, flingVelocity = 320f, minFlingDistance = 12f, cancelVelocity = 200f))
-        assertFalse(shouldTriggerEdgeSwipe(dx = 8f, velocityX = 500f, fromLeft = true, distanceThreshold = 48f, flingVelocity = 320f, minFlingDistance = 12f, cancelVelocity = 200f))
-        assertFalse(shouldTriggerEdgeSwipe(dx = 80f, velocityX = -250f, fromLeft = true, distanceThreshold = 48f, flingVelocity = 320f, minFlingDistance = 12f, cancelVelocity = 200f))
-
-        assertTrue(shouldTriggerEdgeSwipe(dx = -20f, velocityX = -380f, fromLeft = false, distanceThreshold = 48f, flingVelocity = 320f, minFlingDistance = 12f, cancelVelocity = 200f))
-        assertFalse(shouldTriggerEdgeSwipe(dx = -70f, velocityX = 240f, fromLeft = false, distanceThreshold = 48f, flingVelocity = 320f, minFlingDistance = 12f, cancelVelocity = 200f))
-        assertFalse(shouldTriggerEdgeSwipe(dx = 40f, velocityX = 400f, fromLeft = false, distanceThreshold = 48f, flingVelocity = 320f, minFlingDistance = 12f, cancelVelocity = 200f))
-    }
 }

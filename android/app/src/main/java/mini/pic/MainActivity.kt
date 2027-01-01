@@ -22,23 +22,32 @@ import android.text.TextUtils
 import android.util.LruCache
 import android.view.*
 import android.widget.*
-import android.window.OnBackInvokedCallback
-import android.window.OnBackInvokedDispatcher
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import mini.ui.CrownDispatcher
 import mini.ui.CrownMode
 import mini.ui.MiniAction
+import mini.ui.MiniBackDispatcher
 import mini.ui.MiniButtonStyle
 import mini.ui.MiniConfirmStyle
-import mini.ui.MiniDragFrame
+import mini.ui.MiniDialogHost
+import mini.ui.MiniDialogSwipe
+import mini.ui.MiniHaptics
+import mini.ui.MiniHomeExit
 import mini.ui.MiniLayout
+import mini.ui.MiniMotionSwitchRow
 import mini.ui.MiniPageScaffold
+import mini.ui.MiniScrollState
 import mini.ui.MiniStatus
+import mini.ui.MiniSwipeBackCallbacks
+import mini.ui.MiniSwipeBackLayout
+import mini.ui.MiniThemeHelper
+import mini.ui.MiniThemeMode
 import mini.ui.MiniTokens
 import mini.ui.MiniTransitions
 import mini.ui.MiniUi
+import mini.ui.MiniWindowBars
 import java.io.File
 import java.io.IOException
 import org.json.JSONArray
@@ -65,7 +74,21 @@ private const val STATE_ALBUM_ACTION_FOLDER = "state_album_action_folder"
 private const val STATE_PENDING_OP = "state_pending_op"
 private const val STATE_SETTINGS_SCROLL = "state_settings_scroll"
 
-enum class Page { ALBUMS, SETTINGS, VIEWER, ACTIONS, ALBUM_ACTIONS, PICK_ALBUM, SELECT_ALBUMS }
+enum class Page {
+    ALBUMS,
+    SETTINGS,
+    SETTINGS_APPEARANCE,
+    SETTINGS_CROWN,
+    SETTINGS_LANGUAGE,
+    SETTINGS_GALLERY,
+    SETTINGS_STORAGE,
+    ABOUT,
+    VIEWER,
+    ACTIONS,
+    ALBUM_ACTIONS,
+    PICK_ALBUM,
+    SELECT_ALBUMS,
+}
 
 class MainActivity : Activity() {
     private enum class PhotoAction(val labelRes: Int) {
@@ -74,16 +97,19 @@ class MainActivity : Activity() {
         HIDE(R.string.photo_hide), PUBLISH(R.string.photo_publish)
     }
 
-    private enum class ThemeMode(val prefValue: String, val labelRes: Int) {
-        DARK("dark", R.string.theme_dark),
-        LIGHT("light", R.string.theme_light),
-        SYSTEM("system", R.string.theme_system),
-    }
-
     private enum class FileOpResult { COPIED, MOVED, SOURCE_DELETE_FAILED, FAILED }
 
     // ── stable page container ──────────────────────────────────────────
-    private lateinit var stableRoot: GestureFrameLayout
+    private lateinit var stableRoot: MiniSwipeBackLayout
+    private val dialogHost = MiniDialogHost { syncCrownTarget() }
+    private val backDispatcher by lazy {
+        MiniBackDispatcher(
+            activity = this,
+            onBackInvoked = { onBackPressed() },
+        )
+    }
+    private var pendingDeletePic: Pic? = null
+    private val deleteConsentRequestCode = 44
 
     private val storageRoot: File by lazy { Environment.getExternalStorageDirectory() }
     private val mediaOps by lazy { MediaOperations(this, storageRoot) }
@@ -155,30 +181,30 @@ class MainActivity : Activity() {
     private var albumEditInProgress = false
     private var photoVisibilityInProgress = false
     private var photoFileOpInProgress = false
-    private var activeDialog: Dialog? = null
     private val coverPrefs by lazy { getSharedPreferences("covers", MODE_PRIVATE) }
     private val mangaProgressPrefs by lazy { getSharedPreferences("manga_progress", MODE_PRIVATE) }
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private val isExternal get() = intent?.action == Intent.ACTION_VIEW && intent?.data != null
     private val mangaMode get() = prefs.getBoolean("mangaMode", false)
+    private val motionEnabled get() = prefs.getBoolean("motionEnabled", true)
+    private val homeSwipePreview get() = prefs.getBoolean("homeSwipePreview", true)
+    private val crownMode: CrownMode
+        get() = when (prefs.getString("crownMode", "standard")?.lowercase()) {
+            "vertical_wheel", "oppo" -> CrownMode.VERTICAL_WHEEL
+            "rotary_encoder" -> CrownMode.ROTARY_ENCODER
+            else -> CrownMode.STANDARD
+        }
+    private val languageTag: String get() = prefs.getString("language", "system") ?: "system"
     private val crownSensitivity get() = validCrownSensitivity(
         prefs.getFloat("crownSensitivity", DEFAULT_CROWN_SENSITIVITY)
     )
-    private val themeMode: ThemeMode
-        get() {
-            val saved = prefs.getString(THEME_MODE_KEY, ThemeMode.DARK.prefValue)
-            return ThemeMode.values().firstOrNull { it.prefValue == saved } ?: ThemeMode.DARK
-        }
-    private fun isSystemNight(): Boolean =
-        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    private val themeMode: MiniThemeMode
+        get() = MiniThemeMode.fromPref(prefs.getString(THEME_MODE_KEY, MiniThemeMode.DARK.prefValue), MiniThemeMode.DARK)
     private val dark: Boolean
-        get() = when (themeMode) {
-            ThemeMode.DARK -> true
-            ThemeMode.LIGHT -> false
-            ThemeMode.SYSTEM -> isSystemNight()
-        }
+        get() = MiniThemeHelper.resolveDark(themeMode, resources.configuration)
     private val tokens get() = if (dark) MiniTokens.Dark else MiniTokens.Light
-    private val ui by lazy { MiniUi(this, tokens) }
+    private val widgetContext: Context by lazy { MiniThemeHelper.wrapWidgetContext(this, dark) }
+    private val ui by lazy { MiniUi(widgetContext, tokens) }
     private val bg get() = tokens.colors.background
     private var cachedAlbumsPage: View? = null
     private var cachedSettingsPage: View? = null
@@ -189,7 +215,7 @@ class MainActivity : Activity() {
     private var cachedActionsSignature: List<PhotoAction>? = null
     private var albumsSelectionDirty = false
     private var selectBody: LinearLayout? = null
-    private var selectRows = linkedMapOf<String, MotionSwitchRow>()
+    private var selectRows = linkedMapOf<String, MiniMotionSwitchRow>()
     private var selectEmptyView: View? = null
     private var pickerBody: LinearLayout? = null
     private var pickerRows = linkedMapOf<String, View>()
@@ -198,17 +224,10 @@ class MainActivity : Activity() {
     private val settingsWarmup = Runnable { prewarmSettingsPage() }
     private val actionsWarmup = Runnable { prewarmActionsPage() }
     private var pendingActionsPopulate: Runnable? = null
-    private var horizontalDragView: View? = null
-    private var horizontalGestureActive = false
     private var edgeUnderlayView: View? = null
     private var edgeUnderlayPage: Page? = null
     private var edgeUnderlayFromCache = false
     private var edgeUnderlayForward = false
-    private var edgeSettleAnimator: android.animation.ValueAnimator? = null
-    private val edgeTopDragFrame = MiniDragFrame(horizontal = true)
-    private val edgePreviewDragFrame = MiniDragFrame(horizontal = true)
-    private var backCallback: OnBackInvokedCallback? = null
-    private var backCallbackRegistered = false
     private var pendingRestoreState: PendingRestore? = null
 
     private data class PendingRestore(
@@ -326,42 +345,33 @@ class MainActivity : Activity() {
     }
 
     private fun dismissActiveDialog() {
-        activeDialog?.let { dialog ->
-            if (dialog.isShowing) runCatching { dialog.dismiss() }
-        }
-        activeDialog = null
+        dialogHost.dismiss()
     }
 
-    private fun syncApplicationNightMode(mode: ThemeMode) {
+    private fun syncApplicationNightMode(mode: MiniThemeMode) {
         if (Build.VERSION.SDK_INT >= 31) {
             val manager = getSystemService(UiModeManager::class.java)
             val nightMode = when (mode) {
-                ThemeMode.DARK -> UiModeManager.MODE_NIGHT_YES
-                ThemeMode.LIGHT -> UiModeManager.MODE_NIGHT_NO
-                ThemeMode.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
+                MiniThemeMode.DARK -> UiModeManager.MODE_NIGHT_YES
+                MiniThemeMode.LIGHT -> UiModeManager.MODE_NIGHT_NO
+                MiniThemeMode.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
             }
             runCatching { manager?.setApplicationNightMode(nightMode) }
         }
     }
 
     private fun syncBackCallback() {
-        if (Build.VERSION.SDK_INT < 33) return
-        val callback = backCallback ?: OnBackInvokedCallback { onBackPressed() }.also { backCallback = it }
         val shouldHandle = page != Page.ALBUMS && !(page == Page.VIEWER && isExternal)
-        if (shouldHandle && !backCallbackRegistered) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
-            backCallbackRegistered = true
-        } else if (!shouldHandle && backCallbackRegistered) {
-            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
-            backCallbackRegistered = false
-        }
+        backDispatcher.sync(shouldHandle)
     }
 
     private fun unregisterBackCallback() {
-        if (Build.VERSION.SDK_INT >= 33 && backCallbackRegistered) {
-            backCallback?.let(onBackInvokedDispatcher::unregisterOnBackInvokedCallback)
-            backCallbackRegistered = false
-        }
+        backDispatcher.unregister()
+    }
+
+    override fun attachBaseContext(newBase: Context) {
+        val sp = newBase.getSharedPreferences("settings", MODE_PRIVATE)
+        super.attachBaseContext(MiniThemeHelper.wrapLocaleContext(newBase, sp.getString("language", "system")))
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -371,31 +381,104 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         val initialTheme = themeMode
         when (initialTheme) {
-            ThemeMode.DARK -> setTheme(R.style.AppThemeDark)
-            ThemeMode.LIGHT -> setTheme(R.style.AppThemeLight)
-            ThemeMode.SYSTEM -> Unit
+            MiniThemeMode.DARK -> setTheme(R.style.AppThemeDark)
+            MiniThemeMode.LIGHT -> setTheme(R.style.AppThemeLight)
+            MiniThemeMode.SYSTEM -> Unit
         }
         syncApplicationNightMode(initialTheme)
         super.onCreate(state)
 
-        stableRoot = GestureFrameLayout(this).apply {
-            setBackgroundColor(bg)
+        stableRoot = MiniSwipeBackLayout(this, tokens).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            fullScreenSwipeEnabled = true
+            hapticFeedbackEnabledOnCommit = true
             isFocusableInTouchMode = true
             requestFocus()
-            canDragEdge = { left -> !animating && (left || page == Page.ALBUMS || page == Page.VIEWER) }
-            canDragLeftFullScreen = {
-                !animating && when (page) {
-                    Page.ALBUMS -> true
-                    Page.VIEWER -> mangaViewer?.isAtRightEdge() ?: (viewer?.isAtRightEdge() == true)
+            callbacks = object : MiniSwipeBackCallbacks {
+                override fun beforeTouchDown() = prepareViewerForTouch()
+
+                override fun canSwipeBack(): Boolean = !animating && backTargetPage() != null
+
+                override fun resolveBackPreview(): View? {
+                    val target = backTargetPage() ?: return null
+                    val (view, fromCache) = obtainBackPreviewView(target) ?: return null
+                    edgeUnderlayView = view
+                    edgeUnderlayPage = target
+                    edgeUnderlayFromCache = fromCache
+                    edgeUnderlayForward = false
+                    return view
+                }
+
+                override fun onSwipeBackCommitted(dragOffsetX: Float, previewView: View?) {
+                    animating = true
+                    if (!popCurrentPage(dragOffsetX)) {
+                        animateSlideOutToRight(dragOffsetX) {
+                            onBackPressed()
+                            animating = false
+                        }
+                    }
+                }
+
+                override fun canSwipeToHome(): Boolean =
+                    !animating && backTargetPage() == null && homeSwipePreview &&
+                        (page == Page.ALBUMS || (page == Page.VIEWER && isExternal))
+
+                override fun onSwipeToHomeCommitted(dragOffsetX: Float) {
+                    MiniHomeExit.finishWithoutTransition(this@MainActivity, removeTask = true)
+                }
+
+                override fun canSwipeForward(): Boolean = !animating && (page == Page.ALBUMS || page == Page.VIEWER)
+
+                override fun resolveForwardPreview(): View? {
+                    val target = forwardTargetPage() ?: return null
+                    val (view, fromCache) = obtainForwardPreviewView(target) ?: return null
+                    edgeUnderlayView = view
+                    edgeUnderlayPage = target
+                    edgeUnderlayFromCache = fromCache
+                    edgeUnderlayForward = true
+                    return view
+                }
+
+                override fun onSwipeForwardCommitted(dragOffsetX: Float, previewView: View?, outgoingView: View?) {
+                    val expectedTarget = forwardTargetPage()
+                    val reusedForward = if (edgeUnderlayForward && edgeUnderlayView != null && edgeUnderlayPage == expectedTarget) {
+                        val v = edgeUnderlayView!!
+                        edgeUnderlayView = null
+                        edgeUnderlayPage = null
+                        edgeUnderlayFromCache = false
+                        edgeUnderlayForward = false
+                        v
+                    } else {
+                        clearEdgeUnderlay(returnToCache = true)
+                        null
+                    }
+                    animating = true
+                    val activeTop = (outgoingView?.takeIf { it !== reusedForward })
+                        ?: stableRoot.findTopContentView(excluding = reusedForward)
+                    when (page) {
+                        Page.ALBUMS -> animateSlideToSettings(outgoingView = activeTop, preattachedView = reusedForward)
+                        Page.VIEWER -> animateSlideToActions(outgoingView = activeTop, preattachedView = reusedForward)
+                        else -> {
+                            animating = false
+                            if (reusedForward != null && expectedTarget != null) restoreCacheView(expectedTarget, reusedForward)
+                        }
+                    }
+                }
+
+                override fun onSwipeCancelled() {
+                    clearEdgeUnderlay(returnToCache = true)
+                }
+
+                override fun isControlProtected(view: View, rawX: Float, rawY: Float): Boolean = when (view) {
+                    is MangaView -> !view.isAtRightEdge()
+                    is PhotoView -> !view.isAtRightEdge()
                     else -> false
                 }
             }
-            onEdgeProgress = ::handleEdgeProgress
-            onEdgeRelease = ::handleEdgeRelease
-            beforeTouchDown = ::prepareViewerForTouch
         }
         setContentView(stableRoot)
         applySystemBars(fullscreen = false)
+        galleryCache.cleanupOrphanedTemp()
 
         if (isExternal) {
             showExternal(intent.data!!)
@@ -471,7 +554,14 @@ class MainActivity : Activity() {
                 applySystemBars(false)
                 replaceContent(settingsPage())
                 val scrollY = restored.settingsScrollY
-                if (scrollY > 0) settingsScroll?.post { settingsScroll?.scrollTo(0, scrollY) }
+                settingsScroll?.let { scroll ->
+                    MiniScrollState.restore(scroll, scrollY) { page == Page.SETTINGS }
+                }
+            }
+            Page.SETTINGS_APPEARANCE, Page.SETTINGS_CROWN, Page.SETTINGS_LANGUAGE,
+            Page.SETTINGS_GALLERY, Page.SETTINGS_STORAGE, Page.ABOUT -> {
+                applySystemBars(false)
+                replaceContent(settingsPage())
             }
             Page.SELECT_ALBUMS -> {
                 applySystemBars(false)
@@ -561,36 +651,36 @@ class MainActivity : Activity() {
     private fun readImagesPermission(): String = if (Build.VERSION.SDK_INT >= 33)
         Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
 
+    private fun hasLimitedVisualMediaAccess(): Boolean =
+        Build.VERSION.SDK_INT >= 34 &&
+            checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+
     private fun hasGalleryReadAccess(): Boolean =
         (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) ||
-            checkSelfPermission(readImagesPermission()) == PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(readImagesPermission()) == PackageManager.PERMISSION_GRANTED ||
+            hasLimitedVisualMediaAccess()
 
     private fun ensurePermissionAndScan() {
-        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
-            val readPermission = readImagesPermission()
-            if (checkSelfPermission(readPermission) == PackageManager.PERMISSION_GRANTED) {
-                scan()
-                return
-            }
-            showMiniDialog(
-                title = R.string.gallery_permission_title,
-                message = R.string.gallery_permission_message,
-                actions = listOf(
-                    MiniAction(getString(R.string.full_access), MiniButtonStyle.PRIMARY) { requestAllFilesAccess() },
-                    MiniAction(getString(R.string.browse_only), MiniButtonStyle.SECONDARY) {
-                        requestPermissions(arrayOf(readPermission), 9)
-                    },
-                    MiniAction(getString(R.string.not_now), MiniButtonStyle.SECONDARY, onClick = ::showPermissionHint),
-                ),
-                onCancel = ::showPermissionHint,
-            )
+        if (hasGalleryReadAccess()) {
+            scan()
             return
         }
-        if (!hasGalleryReadAccess()) {
-            requestPermissions(arrayOf(readImagesPermission()), 9)
-            return
+        val permissions = if (Build.VERSION.SDK_INT >= 34) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        } else {
+            arrayOf(readImagesPermission())
         }
-        scan()
+        showMiniDialog(
+            title = R.string.gallery_permission_title,
+            message = R.string.gallery_permission_message,
+            actions = listOf(
+                MiniAction(getString(R.string.browse_only), MiniButtonStyle.PRIMARY) {
+                    requestPermissions(permissions, 9)
+                },
+                MiniAction(getString(R.string.not_now), MiniButtonStyle.SECONDARY, onClick = ::showPermissionHint),
+            ),
+            onCancel = ::showPermissionHint,
+        )
     }
 
     private fun showPermissionHint() {
@@ -618,17 +708,20 @@ class MainActivity : Activity() {
         if (permissionSettingsRequested) {
             permissionSettingsRequested = false
             val hadWriteRequest = pendingWriteAction != null
-            if (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) {
+            if ((Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) || hasGalleryReadAccess()) {
                 permissionDenied = false
                 scan()
-                pendingWriteAction?.also { pendingWriteAction = null; it() }
+                val canExecuteWrite = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+                if (canExecuteWrite) {
+                    pendingWriteAction?.also { pendingWriteAction = null; it() }
+                } else {
+                    pendingWriteAction = null
+                    if (hadWriteRequest) toast(getString(R.string.write_permission_denied))
+                }
             } else {
                 pendingWriteAction = null
-                if (hadWriteRequest && hasGalleryReadAccess()) {
-                    toast(getString(R.string.write_permission_denied))
-                } else {
-                    showPermissionHint()
-                }
+                if (hadWriteRequest) toast(getString(R.string.write_permission_denied))
+                else showPermissionHint()
             }
         }
     }
@@ -636,12 +729,16 @@ class MainActivity : Activity() {
     override fun onPause() {
         activityResumed = false
         crownDispatcher.target = null
+        stableRoot.removeCallbacks(settingsWarmup)
+        stableRoot.removeCallbacks(actionsWarmup)
+        detailRequestRunnable?.let(detailRequestHandler::removeCallbacks)
+        detailRequestRunnable = null
         if (page == Page.VIEWER) {
             saveCurrentMangaProgress()
             photoTouchActive = false
             queuedViewerSteps = 0
             crownPages.reset()
-            if (viewer?.hasImage() == true) cancelViewerLoads(abortInFlight = true)
+            cancelViewerLoads(abortInFlight = true)
             cancelViewerTransition()
             clearViewerPrefetch()
         }
@@ -649,9 +746,56 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        super.onStop()
+        stableRoot.cancelActiveDrag()
+        if (page != Page.VIEWER && page != Page.ACTIONS && page != Page.PICK_ALBUM) {
+            clearViewerPrefetch()
+        }
+        viewer?.clearDetailBitmap()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW) {
+            coverCache.evictAll()
+            mangaViewer?.trimMemory(keepVisibleOnly = page == Page.VIEWER)
+            if (page != Page.ALBUMS) cachedAlbumsPage = null
+            if (page != Page.SETTINGS) cachedSettingsPage = null
+            if (page != Page.ACTIONS && page != Page.PICK_ALBUM) cachedActionsPage = null
+            if (page != Page.VIEWER && page != Page.ACTIONS && page != Page.PICK_ALBUM) clearViewerPrefetch()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == deleteConsentRequestCode) {
+            val targetPic = pendingDeletePic
+            pendingDeletePic = null
+            photoFileOpInProgress = false
+            if (resultCode == RESULT_OK && targetPic != null) {
+                val keepEmptyAlbum = targetPic.folder.isNotEmpty() && File(targetPic.folder, SIGNATURE).exists()
+                toast(getString(R.string.photo_deleted))
+                if (isExternal) {
+                    MiniHomeExit.finishWithoutTransition(this, removeTask = true)
+                } else {
+                    reconcileRemovedPhotoInViewer(
+                        removedPath = targetPic.path,
+                        removedFolder = targetPic.folder,
+                        keepEmptySourceAlbum = keepEmptyAlbum,
+                    )
+                }
+            } else if (resultCode != RESULT_OK) {
+                toast(getString(R.string.photo_delete_failed))
+            }
+        }
+    }
+
     override fun onRequestPermissionsResult(code: Int, p: Array<out String>, g: IntArray) {
         super.onRequestPermissionsResult(code, p, g)
-        if (code == 9 && g.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+        if (code == 9 && hasGalleryReadAccess()) {
             permissionDenied = false
             scan()
         } else if (code == 9) showPermissionHint()
@@ -672,24 +816,27 @@ class MainActivity : Activity() {
         if (hasWriteAccess()) {
             onGranted()
         } else if (Build.VERSION.SDK_INT >= 30) {
-            dismissActiveDialog()
             pendingWriteAction = onGranted
-            val dialog = ui.confirm(
-                getString(R.string.file_permission_title), getString(R.string.file_permission_message),
-                getString(R.string.open_settings), getString(R.string.cancel),
-                onConfirm = ::requestAllFilesAccess,
+            val cmd = getString(R.string.storage_permission_adb_cmd)
+            val dialog = ui.dialog(
+                title = getString(R.string.file_permission_title),
+                message = getString(R.string.file_permission_message),
+                actions = listOf(
+                    MiniAction(getString(R.string.open_settings), MiniButtonStyle.PRIMARY) { requestAllFilesAccess() },
+                    MiniAction(getString(R.string.copy_command), MiniButtonStyle.SECONDARY) {
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.file_permission_title), cmd))
+                        toast(getString(R.string.copied))
+                        pendingWriteAction = null
+                    },
+                    MiniAction(getString(R.string.cancel), MiniButtonStyle.SECONDARY) { pendingWriteAction = null },
+                ),
+                style = MiniConfirmStyle.CARD,
             ).apply {
-                setOnCancelListener {
-                    pendingWriteAction = null
-                    if (activeDialog === this) activeDialog = null
-                }
-                setOnDismissListener {
-                    if (activeDialog === this) activeDialog = null
-                }
+                setOnCancelListener { pendingWriteAction = null }
             }
-            attachDialogSwipeBack(dialog)
-            activeDialog = dialog
-            dialog.show()
+            MiniDialogSwipe.attach(dialog, tokens)
+            dialogHost.show(dialog)
         } else {
             pendingWriteAction = onGranted
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 10)
@@ -772,6 +919,7 @@ class MainActivity : Activity() {
     private fun scanMediaStoreImages(includeHidden: Boolean): LinkedHashMap<String, MutableList<Pic>> {
         val all = mutableListOf<Pic>()
         val projection = buildList {
+            add(MediaStore.Images.Media._ID)
             add(MediaStore.Images.Media.DATA)
             if (Build.VERSION.SDK_INT >= 29) add(MediaStore.Images.Media.RELATIVE_PATH)
             add(MediaStore.Images.Media.DISPLAY_NAME)
@@ -786,6 +934,7 @@ class MainActivity : Activity() {
             )
         } catch (_: Exception) { null } ?: return linkedMapOf()
         cursor.use {
+            val idIndex = it.getColumnIndex(MediaStore.Images.Media._ID)
             val dataIndex = it.getColumnIndex(MediaStore.Images.Media.DATA)
             val relativeIndex = if (Build.VERSION.SDK_INT >= 29) {
                 it.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
@@ -795,20 +944,33 @@ class MainActivity : Activity() {
             val sizeIndex = it.getColumnIndex(MediaStore.Images.Media.SIZE)
             val mimeIndex = it.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
             while (it.moveToNext()) {
+                val id = if (idIndex >= 0) it.getLong(idIndex) else -1L
                 val name = if (nameIndex >= 0) it.getString(nameIndex) ?: continue else continue
                 if (!includeHidden && name.startsWith(".")) continue
                 val mime = if (mimeIndex >= 0) it.getString(mimeIndex) ?: "" else ""
-                val path = if (dataIndex >= 0) it.getString(dataIndex) else null
-                if (path.isNullOrBlank()) continue
-                if (!isSupportedImageName(name) && !isSupportedImageName(File(path).name)) continue
+                val rawPath = if (dataIndex >= 0) it.getString(dataIndex) else null
+                val uriFallback = if (id > 0L) {
+                    ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id).toString()
+                } else null
+                val usablePath = when {
+                    !rawPath.isNullOrBlank() && File(rawPath).canRead() -> rawPath
+                    uriFallback != null -> uriFallback
+                    !rawPath.isNullOrBlank() -> rawPath
+                    else -> continue
+                }
+                if (!isSupportedImageName(name) && (rawPath == null || !isSupportedImageName(File(rawPath).name))) continue
                 if (mime.isNotEmpty() && !mime.startsWith("image/")) continue
-                val folder = if (relativeIndex >= 0) {
-                    val relative = it.getString(relativeIndex).orEmpty().trimEnd('/')
-                    File(storageRoot, relative).absolutePath
-                } else File(path).parentFile?.absolutePath ?: continue
+                val folder = when {
+                    relativeIndex >= 0 -> {
+                        val relative = it.getString(relativeIndex).orEmpty().trimEnd('/')
+                        File(storageRoot, relative).absolutePath
+                    }
+                    rawPath != null -> File(rawPath).parentFile?.absolutePath ?: continue
+                    else -> File(storageRoot, "Pictures").absolutePath
+                }
                 val modifiedSeconds = if (modifiedIndex >= 0) it.getLong(modifiedIndex) else 0L
-                val size = if (sizeIndex >= 0) it.getLong(sizeIndex) else File(path).length()
-                all += Pic(path, folder, modifiedSeconds * 1000L, size)
+                val size = if (sizeIndex >= 0) it.getLong(sizeIndex) else (rawPath?.let { p -> File(p).length() } ?: 0L)
+                all += Pic(usablePath, folder, modifiedSeconds * 1000L, size)
             }
         }
         return groupGalleryImages(all, includeHidden)
@@ -838,6 +1000,8 @@ class MainActivity : Activity() {
         Page.ALBUMS -> null
         Page.VIEWER -> if (isExternal) null else previousPage
         Page.SETTINGS -> Page.ALBUMS
+        Page.SETTINGS_APPEARANCE, Page.SETTINGS_CROWN, Page.SETTINGS_LANGUAGE,
+        Page.SETTINGS_GALLERY, Page.SETTINGS_STORAGE, Page.ABOUT -> Page.SETTINGS
         Page.ACTIONS -> Page.VIEWER
         Page.ALBUM_ACTIONS -> Page.ALBUMS
         Page.PICK_ALBUM -> Page.ACTIONS
@@ -887,6 +1051,7 @@ class MainActivity : Activity() {
                 actionsPage(activate = false, deferButtonsIfCold = false) to true
             }
         }
+        Page.SELECT_ALBUMS -> obtainBackPreviewView(selectAlbumsFrom)
         else -> null
     }
 
@@ -946,32 +1111,6 @@ class MainActivity : Activity() {
         else -> null
     }
 
-    private fun scheduleEdgeDrag(top: View, underlay: View?, dx: Float) {
-        edgeTopDragFrame.schedule(top, dx)
-        if (underlay != null && underlay.parent === stableRoot) {
-            val width = stableRoot.width.coerceAtLeast(1).toFloat()
-            edgePreviewDragFrame.schedule(underlay, if (edgeUnderlayForward) width + dx else -width + dx)
-        } else {
-            edgePreviewDragFrame.cancel()
-        }
-    }
-
-    private fun flushEdgeDrag() {
-        edgeTopDragFrame.flush()
-        edgePreviewDragFrame.flush()
-    }
-
-    private fun cancelEdgeSettle() {
-        edgeSettleAnimator?.cancel()
-        edgeSettleAnimator = null
-    }
-
-    private fun cancelEdgeDragFrame() {
-        cancelEdgeSettle()
-        edgeTopDragFrame.cancel()
-        edgePreviewDragFrame.cancel()
-    }
-
     private fun clearEdgeUnderlay(returnToCache: Boolean) {
         val underlay = edgeUnderlayView
         val target = edgeUnderlayPage
@@ -989,177 +1128,6 @@ class MainActivity : Activity() {
             findPhotoView(underlay)?.release()
             findMangaView(underlay)?.release()
         }
-    }
-
-    private fun handleEdgeProgress(dx: Float) {
-        cancelEdgeSettle()
-        val top = stableRoot.getChildAt(stableRoot.childCount - 1)
-        if (horizontalDragView == null) {
-            horizontalDragView = top
-            horizontalGestureActive = top != null
-        }
-        val activeTop = horizontalDragView
-        if (activeTop != null && edgeUnderlayView != null &&
-            ((dx > 0f && edgeUnderlayForward) || (dx < 0f && !edgeUnderlayForward))
-        ) {
-            clearEdgeUnderlay(returnToCache = true)
-        }
-        if (activeTop != null && edgeUnderlayView == null) {
-            val width = stableRoot.width.coerceAtLeast(1).toFloat()
-            if (dx > 0f) {
-                backTargetPage()?.let { target ->
-                    obtainBackPreviewView(target)?.let { (underlay, fromCache) ->
-                        if (underlay !== activeTop) {
-                            MiniTransitions.cancelAndReset(underlay)
-                            (underlay.parent as? ViewGroup)?.removeView(underlay)
-                            stableRoot.addView(underlay, 0, FrameLayout.LayoutParams(-1, -1))
-                            underlay.translationX = -width + dx
-                            edgeUnderlayView = underlay
-                            edgeUnderlayPage = target
-                            edgeUnderlayFromCache = fromCache
-                            edgeUnderlayForward = false
-                        }
-                    }
-                }
-            } else if (dx < 0f) {
-                forwardTargetPage()?.let { target ->
-                    obtainForwardPreviewView(target)?.let { (underlay, fromCache) ->
-                        if (underlay !== activeTop) {
-                            MiniTransitions.cancelAndReset(underlay)
-                            (underlay.parent as? ViewGroup)?.removeView(underlay)
-                            stableRoot.addView(underlay, FrameLayout.LayoutParams(-1, -1))
-                            underlay.translationX = width + dx
-                            edgeUnderlayView = underlay
-                            edgeUnderlayPage = target
-                            edgeUnderlayFromCache = fromCache
-                            edgeUnderlayForward = true
-                        }
-                    }
-                }
-            }
-        }
-        val topIsExpected = if (edgeUnderlayForward && edgeUnderlayView != null) {
-            stableRoot.getChildAt(stableRoot.childCount - 1) === edgeUnderlayView
-        } else {
-            stableRoot.getChildAt(stableRoot.childCount - 1) === activeTop
-        }
-        if (horizontalGestureActive && activeTop != null && activeTop.parent === stableRoot && topIsExpected) {
-            scheduleEdgeDrag(activeTop, edgeUnderlayView, dx)
-        }
-    }
-
-    private fun handleEdgeRelease(dx: Float, velocityX: Float, left: Boolean, cancelled: Boolean) {
-        val top = horizontalDragView
-        val underlay = edgeUnderlayView
-        val forward = edgeUnderlayForward
-        horizontalGestureActive = false
-        horizontalDragView = null
-        flushEdgeDrag()
-        val topIsExpected = top != null && top.parent === stableRoot && (
-            if (forward && underlay != null) stableRoot.getChildAt(stableRoot.childCount - 1) === underlay
-            else stableRoot.getChildAt(stableRoot.childCount - 1) === top
-        )
-        if (topIsExpected) {
-            if (!cancelled && onEdgeSwipe(dx, velocityX, left, top!!)) return
-            val width = stableRoot.width.coerceAtLeast(1).toFloat()
-            val startTop = top!!.translationX
-            val duration = MiniTransitions.settleDuration(
-                remaining = startTop,
-                span = width,
-                fullMs = tokens.motion.pageExitMs.toLong(),
-                minMs = tokens.motion.minSettleMs.toLong(),
-            )
-            if (!MiniTransitions.isEnabled(this) || duration <= 0L || abs(startTop) < 0.5f) {
-                top.translationX = 0f
-                if (underlay != null) clearEdgeUnderlay(returnToCache = true)
-                return
-            }
-            cancelEdgeSettle()
-            var cancelledSettle = false
-            val easing = MiniTransitions.interpolator(tokens.motion.standardEasing)
-            edgeSettleAnimator = android.animation.ValueAnimator.ofFloat(startTop, 0f).apply {
-                this.duration = duration
-                interpolator = easing
-                addUpdateListener { anim ->
-                    val value = anim.animatedValue as Float
-                    if (top.parent === stableRoot) top.translationX = value
-                    if (underlay != null && underlay.parent === stableRoot) {
-                        underlay.translationX = if (forward) width + value else -width + value
-                    }
-                }
-                addListener(object : android.animation.AnimatorListenerAdapter() {
-                    override fun onAnimationCancel(animation: android.animation.Animator) {
-                        cancelledSettle = true
-                    }
-
-                    override fun onAnimationEnd(animation: android.animation.Animator) {
-                        if (edgeSettleAnimator === animation) edgeSettleAnimator = null
-                        if (!cancelledSettle && edgeUnderlayView === underlay) {
-                            clearEdgeUnderlay(returnToCache = true)
-                        }
-                    }
-                })
-                start()
-            }
-        } else {
-            clearEdgeUnderlay(returnToCache = true)
-        }
-    }
-
-    private fun onEdgeSwipe(dx: Float, velocityX: Float, fromLeft: Boolean, activeTop: View): Boolean {
-        if (animating) return true
-        val width = stableRoot.width.coerceAtLeast(1).toFloat()
-        val distanceThreshold = (width * 0.25f)
-            .coerceIn(dp(EDGE_SWIPE_MIN_THRESHOLD_DP), dp(EDGE_SWIPE_MAX_THRESHOLD_DP))
-        val triggered = shouldTriggerEdgeSwipe(
-            dx = dx,
-            velocityX = velocityX,
-            fromLeft = fromLeft,
-            distanceThreshold = distanceThreshold,
-            flingVelocity = dp(EDGE_SWIPE_FLING_VELOCITY_DP),
-            minFlingDistance = dp(EDGE_SWIPE_FLING_MIN_DISTANCE_DP),
-            cancelVelocity = dp(EDGE_SWIPE_CANCEL_VELOCITY_DP),
-        )
-        if (!triggered) return false
-
-        if (fromLeft) {
-            val willFinish = page == Page.ALBUMS || (page == Page.VIEWER && isExternal)
-            if (willFinish) {
-                onBackPressed()
-            } else {
-                animating = true
-                if (popCurrentPage(dx)) return true
-                animateSlideOutToRight(dx) {
-                    onBackPressed()
-                    animating = false
-                }
-            }
-            return true
-        }
-
-        val expectedTarget = forwardTargetPage()
-        val reusedForward = if (edgeUnderlayForward && edgeUnderlayView != null && edgeUnderlayPage == expectedTarget) {
-            val view = edgeUnderlayView!!
-            edgeUnderlayView = null
-            edgeUnderlayPage = null
-            edgeUnderlayFromCache = false
-            edgeUnderlayForward = false
-            view
-        } else {
-            clearEdgeUnderlay(returnToCache = true)
-            null
-        }
-        animating = true
-        when (page) {
-            Page.ALBUMS -> animateSlideToSettings(outgoingView = activeTop, preattachedView = reusedForward)
-            Page.VIEWER -> animateSlideToActions(outgoingView = activeTop, preattachedView = reusedForward)
-            else -> {
-                animating = false
-                if (reusedForward != null) restoreCacheView(expectedTarget!!, reusedForward)
-                return false
-            }
-        }
-        return true
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -1272,12 +1240,10 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        val wasDragging = horizontalGestureActive || edgeUnderlayView != null
-        val activeTop = stableRoot.getChildAt(stableRoot.childCount - 1)
+        val wasDragging = edgeUnderlayView != null
+        val activeTop = stableRoot.findTopContentView()
         val dragOffset = if (wasDragging) activeTop?.translationX?.coerceAtLeast(0f) ?: 0f else 0f
-        cancelEdgeDragFrame()
-        horizontalGestureActive = false
-        horizontalDragView = null
+        stableRoot.cancelActiveDrag()
         if (!wasDragging) {
             for (index in 0 until stableRoot.childCount) {
                 MiniTransitions.cancelAndReset(stableRoot.getChildAt(index))
@@ -1287,7 +1253,11 @@ class MainActivity : Activity() {
         val target = backTargetPage()
         if (target == null) {
             clearEdgeUnderlay(returnToCache = true)
-            if (page == Page.VIEWER) leaveViewer() else super.onBackPressed()
+            if (page == Page.VIEWER) {
+                leaveViewer()
+            } else if (!backDispatcher.handleLegacyBack(false)) {
+                MiniHomeExit.finishWithoutTransition(this, removeTask = true)
+            }
             return
         }
         if (!popCurrentPage(dragOffset)) {
@@ -1304,8 +1274,10 @@ class MainActivity : Activity() {
                     replaceContent(buildActionsPage())
                 }
                 Page.SELECT_ALBUMS -> if (selectAlbumsFrom == Page.ALBUMS) restoreAlbumsPage() else replaceContent(settingsPage())
+                Page.SETTINGS_APPEARANCE, Page.SETTINGS_CROWN, Page.SETTINGS_LANGUAGE,
+                Page.SETTINGS_GALLERY, Page.SETTINGS_STORAGE, Page.ABOUT -> replaceContent(settingsPage())
                 Page.SETTINGS -> restoreAlbumsPage()
-                else -> super.onBackPressed()
+                else -> MiniHomeExit.finishWithoutTransition(this, removeTask = true)
             }
         }
     }
@@ -1313,7 +1285,7 @@ class MainActivity : Activity() {
     private fun leaveViewer() {
         discardViewerCache()
         discardActionsCache()
-        if (isExternal) finish()
+        if (isExternal) MiniHomeExit.finishWithoutTransition(this, removeTask = true)
         else if (previousPage == Page.ALBUMS) restoreAlbumsPage()
         else replaceContent(settingsPage())
     }
@@ -1387,9 +1359,7 @@ class MainActivity : Activity() {
 
     private fun replaceContent(view: View) {
         dismissActiveDialog()
-        cancelEdgeDragFrame()
-        horizontalGestureActive = false
-        horizontalDragView = null
+        stableRoot.cancelActiveDrag()
         clearEdgeUnderlay(returnToCache = true)
         for (index in 0 until stableRoot.childCount) {
             MiniTransitions.cancelAndReset(stableRoot.getChildAt(index))
@@ -1401,52 +1371,32 @@ class MainActivity : Activity() {
     }
 
     private fun applySystemBars(fullscreen: Boolean) {
+        if (!fullscreen) {
+            MiniWindowBars.configure(window, dark)
+            MiniWindowBars.updateAppearance(window, dark)
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.insetsController?.show(WindowInsets.Type.systemBars())
+            }
+            return
+        }
         if (Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(!fullscreen)
+            window.setDecorFitsSystemWindows(false)
             window.insetsController?.let { controller ->
-                val lightBars = if (!dark && !fullscreen) {
-                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                } else 0
                 controller.setSystemBarsAppearance(
-                    lightBars,
+                    0,
                     WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                         WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
                 )
-                if (fullscreen) {
-                    controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    controller.hide(WindowInsets.Type.systemBars())
-                } else {
-                    controller.show(WindowInsets.Type.systemBars())
-                }
-            }
-            if (!fullscreen) {
-                @Suppress("DEPRECATION")
-                window.statusBarColor = bg
-                @Suppress("DEPRECATION")
-                window.navigationBarColor = bg
+                controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsets.Type.systemBars())
             }
         } else {
             @Suppress("DEPRECATION")
-            var flags = if (fullscreen) {
-                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-            } else 0
-            if (!dark && !fullscreen) {
-                @Suppress("DEPRECATION")
-                flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                if (Build.VERSION.SDK_INT >= 26) {
-                    @Suppress("DEPRECATION")
-                    flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                }
-            }
+            val flags = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
             @Suppress("DEPRECATION")
             if (window.decorView.systemUiVisibility != flags) window.decorView.systemUiVisibility = flags
-            @Suppress("DEPRECATION")
-            window.statusBarColor = bg
-            @Suppress("DEPRECATION")
-            window.navigationBarColor = bg
         }
     }
 
@@ -1457,11 +1407,12 @@ class MainActivity : Activity() {
     private fun animateSlideToSettings() = animateSlideToSettings(outgoingView = null, preattachedView = null)
 
     private fun animateSlideToSettings(outgoingView: View?, preattachedView: View?) {
-        val outgoing = outgoingView ?: stableRoot.getChildAt(stableRoot.childCount - 1)
-        cachedAlbumsPage = outgoing
+        val newView = preattachedView ?: settingsPage()
+        val outgoing = (outgoingView?.takeIf { it !== newView })
+            ?: stableRoot.findTopContentView(excluding = newView)
+        if (outgoing != null) cachedAlbumsPage = outgoing
         page = Page.SETTINGS
         applySystemBars(false)
-        val newView = preattachedView ?: settingsPage()
         cachedSettingsPage = newView
         animateSlideInFromX(newView, oldOverride = outgoing)
     }
@@ -1469,13 +1420,14 @@ class MainActivity : Activity() {
     private fun animateSlideToActions() = animateSlideToActions(outgoingView = null, preattachedView = null)
 
     private fun animateSlideToActions(outgoingView: View?, preattachedView: View?) {
-        val outgoing = outgoingView ?: stableRoot.getChildAt(stableRoot.childCount - 1)
-        if (page == Page.VIEWER) {
+        val newView = preattachedView ?: actionsPage(activate = false, deferButtonsIfCold = false)
+        val outgoing = (outgoingView?.takeIf { it !== newView })
+            ?: stableRoot.findTopContentView(excluding = newView)
+        if (page == Page.VIEWER && outgoing != null) {
             viewer?.preserveStateOnDetach = true
             mangaViewer?.preserveStateOnDetach = true
             cachedViewerPage = outgoing
         }
-        val newView = preattachedView ?: actionsPage(activate = false, deferButtonsIfCold = false)
         flushPendingActionsPopulate()
         cachedActionsTitleView?.text = currentPhotoTitle()
         val types = photoActionTypes()
@@ -1488,7 +1440,7 @@ class MainActivity : Activity() {
 
     private fun animateSlideToAlbumActions(folder: String) {
         if (page == Page.ALBUMS) {
-            cachedAlbumsPage = stableRoot.getChildAt(stableRoot.childCount - 1)
+            cachedAlbumsPage = stableRoot.findTopContentView()
         }
         applySystemBars(false)
         val newView = buildAlbumActionsPage(folder)
@@ -1496,7 +1448,8 @@ class MainActivity : Activity() {
     }
 
     private fun animateSlideInFromX(newView: View, oldOverride: View? = null, onEnd: (() -> Unit)? = null) {
-        val old = oldOverride ?: stableRoot.getChildAt(stableRoot.childCount - 1)
+        val old = (oldOverride?.takeIf { it !== newView })
+            ?: stableRoot.findTopContentView(excluding = newView)
         if (old == null) {
             replaceContent(newView)
             onEnd?.invoke()
@@ -1522,7 +1475,7 @@ class MainActivity : Activity() {
         preservePreviews: Boolean = false,
         fallbackHostSize: Pair<Int, Int>? = null,
     ): Boolean {
-        val current = stableRoot.getChildAt(stableRoot.childCount - 1) ?: return false
+        val current = stableRoot.findTopContentView() ?: return false
         val fromPage = page
         if (fromPage == Page.PICK_ALBUM && target != Page.PICK_ALBUM) pendingFileOp = null
         if (fromPage == Page.ALBUM_ACTIONS && target != Page.ALBUM_ACTIONS) albumActionFolder = null
@@ -1569,15 +1522,19 @@ class MainActivity : Activity() {
                 else -> null
             }?.also(MiniTransitions::cancelAndReset)
         }
+        val safeCachedIncoming = cachedIncoming?.takeIf { it !== current }
         if (cachedIncoming === current) {
-            animating = false
-            page = target
-            syncCrownTarget()
-            return true
+            when (target) {
+                Page.ALBUMS -> cachedAlbumsPage = null
+                Page.SETTINGS -> cachedSettingsPage = null
+                Page.VIEWER -> discardViewerCache(clearPreviews = !preservePreviews)
+                Page.ACTIONS -> discardActionsCache()
+                else -> Unit
+            }
         }
         animating = true
         page = target
-        val incoming = cachedIncoming ?: when (target) {
+        val incoming = safeCachedIncoming ?: when (target) {
             Page.ALBUMS -> buildAlbumsPage(activate = false)
             Page.SETTINGS -> settingsPage(activate = false)
             Page.VIEWER -> buildViewerPage(
@@ -2390,7 +2347,6 @@ class MainActivity : Activity() {
     private fun releasePreview(drawable: Drawable?) {
         (drawable as? Animatable)?.stop()
         drawable?.callback = null
-        (drawable as? BitmapDrawable)?.bitmap?.let { if (!it.isRecycled) it.recycle() }
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -2419,7 +2375,7 @@ class MainActivity : Activity() {
         val headerView = ui.header(
             title = getString(R.string.albums),
             action = settingsButton,
-            onTitleClick = { finishAndRemoveTask() },
+            onTitleClick = { MiniHomeExit.finishWithoutTransition(this, removeTask = true) },
         )
         (headerView as ViewGroup).getChildAt(0).contentDescription = getString(R.string.albums_exit_description)
         column.addView(headerView, LinearLayout.LayoutParams(-1, -2))
@@ -2747,6 +2703,51 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun settingsEntryRow(title: CharSequence, summary: CharSequence, onClick: () -> Unit): View {
+        val chevron = ImageView(widgetContext).apply {
+            val size = dp(18)
+            layoutParams = LinearLayout.LayoutParams(size, size)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageResource(R.drawable.ic_forward)
+            imageTintList = ColorStateList.valueOf(tokens.colors.muted)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        return ui.itemRow(
+            title = title,
+            subtitle = summary,
+            trailing = chevron,
+            onClick = {
+                MiniHaptics.tap(chevron)
+                onClick()
+            },
+        )
+    }
+
+    private fun openSettingsSubpage(target: Page, view: View) {
+        if (page == Page.SETTINGS) cachedSettingsPage = stableRoot.getChildAt(stableRoot.childCount - 1)
+        page = target
+        applySystemBars(false)
+        animateSlideInFromX(view)
+    }
+
+    private fun storageStatusText(): String = when {
+        Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager() -> getString(R.string.storage_status_full)
+        checkSelfPermission(readImagesPermission()) == PackageManager.PERMISSION_GRANTED -> getString(R.string.storage_status_standard)
+        hasLimitedVisualMediaAccess() -> getString(R.string.storage_status_limited)
+        else -> getString(R.string.storage_status_none)
+    }
+
+    private fun currentVersionLabel(): String = runCatching {
+        val info = if (Build.VERSION.SDK_INT >= 33) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+        getString(R.string.about_version_code, info.versionName.orEmpty(), code)
+    }.getOrDefault("")
+
     private fun buildSettingsPage(): View = buildSettingsPage(activate = true)
 
     private fun buildSettingsPage(activate: Boolean): View {
@@ -2756,17 +2757,54 @@ class MainActivity : Activity() {
             leadingAction = backButton(),
         )
         settingsScroll = scaffold.scroll
+        val themeSummary = getString(
+            when (themeMode) {
+                MiniThemeMode.DARK -> R.string.theme_dark
+                MiniThemeMode.LIGHT -> R.string.theme_light
+                MiniThemeMode.SYSTEM -> R.string.theme_system
+            },
+        )
+        val crownShort = getString(
+            when (crownMode) {
+                CrownMode.STANDARD -> R.string.crown_mode_standard_short
+                CrownMode.VERTICAL_WHEEL -> R.string.crown_mode_wheel_short
+                CrownMode.ROTARY_ENCODER -> R.string.crown_mode_rotary_short
+            },
+        )
+        val crownSummary = getString(R.string.crown_summary, crownShort, (crownSensitivity * 100f).roundToInt())
+        val langSummary = when (languageTag) {
+            "zh" -> getString(R.string.lang_zh)
+            "en" -> getString(R.string.lang_en)
+            else -> getString(R.string.lang_system)
+        }
         scaffold.body.apply {
-            addView(ui.sectionHeader(getString(R.string.section_albums)))
+            addView(settingsEntryRow(getString(R.string.section_albums), sortSummaryText()) {
+                openSettingsSubpage(Page.SETTINGS_GALLERY, buildGallerySettingsPage())
+            })
+            addView(settingsEntryRow(getString(R.string.section_interaction), crownSummary) {
+                openSettingsSubpage(Page.SETTINGS_CROWN, buildCrownSettingsPage())
+            })
+            addView(settingsEntryRow(getString(R.string.appearance), themeSummary) {
+                openSettingsSubpage(Page.SETTINGS_APPEARANCE, buildAppearanceSettingsPage())
+            })
+            addView(settingsEntryRow(getString(R.string.section_language), langSummary) {
+                openSettingsSubpage(Page.SETTINGS_LANGUAGE, buildLanguageSettingsPage())
+            })
+            addView(settingsEntryRow(getString(R.string.storage), storageStatusText()) {
+                openSettingsSubpage(Page.SETTINGS_STORAGE, buildStorageSettingsPage())
+            })
+            addView(settingsEntryRow(getString(R.string.section_about), currentVersionLabel()) {
+                openSettingsSubpage(Page.ABOUT, buildAboutPage())
+            })
+        }
+        return scaffold.page
+    }
+
+    private fun buildGallerySettingsPage(): View {
+        val scaffold = ui.scrollPage(title = getString(R.string.section_albums), leadingAction = backButton())
+        scaffold.body.apply {
             addView(settingCard(getString(R.string.home_albums), getString(R.string.home_albums_summary)) { showAlbumSelection(Page.SETTINGS) })
             addView(settingCard(getString(R.string.new_album), getString(R.string.new_album_summary)) { ensureWriteAccess { newAlbum() } })
-
-            addView(ui.sectionHeader(getString(R.string.section_interaction)))
-            addView(switchCard(getString(R.string.crown_zoom), prefs.getBoolean("crownZoom", true)) {
-                prefs.edit().putBoolean("crownZoom", it).apply()
-                crownPages.reset()
-            })
-            addView(crownSensitivityControl())
             addView(switchCard(getString(R.string.enable_manga_mode), mangaMode) {
                 prefs.edit().putBoolean("mangaMode", it).apply()
             })
@@ -2774,24 +2812,136 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean("hidden", it).apply()
                 scan()
             })
-            addView(TextView(this@MainActivity).apply {
+            addView(TextView(widgetContext).apply {
                 text = getString(R.string.scan_hidden_files_summary)
                 textSize = tokens.dimensions.captionSp.toFloat()
                 setTextColor(tokens.colors.muted)
                 setPaddingRelative(dp(tokens.dimensions.spaceMd), 0, dp(tokens.dimensions.spaceMd), dp(tokens.dimensions.spaceXs))
             })
-
-            addView(ui.sectionHeader(getString(R.string.appearance)))
-            addView(themeCard())
             val initialSortSummary = sortSummaryText()
             val sortRow = settingCard(getString(R.string.sort_order), initialSortSummary) { showSortDialog() }
             sortSummaryView = findTextViewByText(sortRow, initialSortSummary)
             addView(sortRow)
-
-            addView(ui.sectionHeader(getString(R.string.section_tools)))
             addView(settingCard(getString(R.string.rescan), getString(R.string.rescan_summary)) { scan(); toast(getString(R.string.scanning)) })
-            addView(settingCard(getString(R.string.check_for_updates), getString(R.string.check_for_updates_summary)) { openReleases() })
         }
+        return scaffold.page
+    }
+
+    private fun buildCrownSettingsPage(): View {
+        val scaffold = ui.scrollPage(title = getString(R.string.section_interaction), leadingAction = backButton())
+        val modes = listOf(CrownMode.STANDARD, CrownMode.VERTICAL_WHEEL, CrownMode.ROTARY_ENCODER)
+        scaffold.body.apply {
+            addView(switchCard(getString(R.string.crown_zoom), prefs.getBoolean("crownZoom", true)) {
+                prefs.edit().putBoolean("crownZoom", it).apply()
+                crownPages.reset()
+            })
+            addView(ui.radioGroup(
+                listOf(
+                    getString(R.string.crown_mode_standard),
+                    getString(R.string.crown_mode_wheel),
+                    getString(R.string.crown_mode_rotary),
+                ),
+                modes.indexOf(crownMode).coerceAtLeast(0),
+            ) { idx ->
+                prefs.edit().putString("crownMode", modes[idx].name.lowercase()).apply()
+                crownDispatcher = CrownDispatcher(mode = crownMode, pixelsPerUnit = currentCrownPixelsPerUnit())
+                syncCrownTarget()
+            })
+            addView(crownSensitivityControl())
+        }
+        return scaffold.page
+    }
+
+    private fun buildAppearanceSettingsPage(): View {
+        val scaffold = ui.scrollPage(title = getString(R.string.appearance), leadingAction = backButton())
+        scaffold.body.apply {
+            addView(themeCard())
+            addView(switchCard(getString(R.string.motion_enabled), motionEnabled) {
+                prefs.edit().putBoolean("motionEnabled", it).apply()
+            })
+            addView(switchCard(getString(R.string.home_swipe_preview), homeSwipePreview) {
+                prefs.edit().putBoolean("homeSwipePreview", it).apply()
+            })
+        }
+        return scaffold.page
+    }
+
+    private fun buildLanguageSettingsPage(): View {
+        val scaffold = ui.scrollPage(title = getString(R.string.section_language), leadingAction = backButton())
+        val options = listOf("system", "zh", "en")
+        scaffold.body.addView(ui.radioGroup(
+            listOf(getString(R.string.lang_system), getString(R.string.lang_zh), getString(R.string.lang_en)),
+            options.indexOf(languageTag).coerceAtLeast(0),
+        ) { idx ->
+            val next = options[idx]
+            if (next != languageTag) {
+                prefs.edit().putString("language", next).apply()
+                recreate()
+            }
+        })
+        return scaffold.page
+    }
+
+    private fun buildStorageSettingsPage(): View {
+        val scaffold = ui.scrollPage(title = getString(R.string.storage), leadingAction = backButton())
+        scaffold.body.apply {
+            addView(settingCard(getString(R.string.storage), storageStatusText()) {
+                if (!hasGalleryReadAccess()) ensurePermissionAndScan()
+            })
+            if (Build.VERSION.SDK_INT >= 30) {
+                addView(ui.sectionHeader(getString(R.string.storage_optional_all_files)))
+                addView(settingCard(
+                    getString(R.string.full_access),
+                    if (Environment.isExternalStorageManager()) getString(R.string.storage_status_full) else getString(R.string.open_settings),
+                ) { requestAllFilesAccess() })
+                addView(TextView(widgetContext).apply {
+                    text = "${getString(R.string.storage_optional_tip)}\n${getString(R.string.storage_permission_adb_cmd)}"
+                    textSize = tokens.dimensions.captionSp.toFloat()
+                    setTextColor(tokens.colors.muted)
+                    setPaddingRelative(dp(tokens.dimensions.spaceMd), 0, dp(tokens.dimensions.spaceMd), dp(tokens.dimensions.spaceXs))
+                })
+                addView(ui.button(getString(R.string.copy_command), MiniButtonStyle.SECONDARY) {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.storage_optional_all_files), getString(R.string.storage_permission_adb_cmd)))
+                    toast(getString(R.string.copied))
+                })
+            }
+        }
+        return scaffold.page
+    }
+
+    private fun buildAboutPage(): View {
+        val scaffold = ui.scrollPage(title = getString(R.string.section_about), leadingAction = backButton())
+        val d = tokens.dimensions
+        val pad = dp(d.spaceMd)
+        val card = ui.column(d.spaceXs).apply {
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(d.radius).toFloat()
+                setColor(tokens.colors.surface)
+            }
+            addView(TextView(widgetContext).apply {
+                text = getString(R.string.app_name)
+                textSize = d.bodySp.toFloat()
+                setTextColor(tokens.colors.onSurface)
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            listOf(
+                currentVersionLabel(),
+                getString(R.string.about_framework),
+                getString(R.string.about_package, packageName),
+                getString(R.string.about_license),
+                getString(R.string.about_privacy),
+            ).forEach { line ->
+                addView(TextView(widgetContext).apply {
+                    text = line
+                    textSize = d.captionSp.toFloat()
+                    setTextColor(tokens.colors.muted)
+                })
+            }
+        }
+        scaffold.body.addView(card)
+        scaffold.body.addView(ui.button(getString(R.string.check_for_updates)) { openReleases() })
         return scaffold.page
     }
 
@@ -2821,12 +2971,27 @@ class MainActivity : Activity() {
 
     private fun populateActionsBody(body: LinearLayout, types: List<PhotoAction>) {
         body.removeAllViews()
+        val pic = viewerPics.getOrNull(viewerIndex)
+        val deleteCap = pic?.let { mediaOps.deleteCapability(it.path) }
+        val readOnlyExternal = isExternal && (
+            deleteCap == ExternalDeleteCapability.UNSUPPORTED_READ_ONLY ||
+                deleteCap == ExternalDeleteCapability.UNSAFE
+        )
         types.forEach { action ->
             val style = if (action == PhotoAction.DELETE) MiniButtonStyle.DANGER else MiniButtonStyle.SECONDARY
+            val disabled = readOnlyExternal && (action == PhotoAction.DELETE || action == PhotoAction.MOVE)
             body.addView(
-                ui.button(getString(action.labelRes), style) { runAction(action) },
+                ui.button(getString(action.labelRes), style) { runAction(action) }.apply { isEnabled = !disabled },
                 LinearLayout.LayoutParams(-1, -2),
             )
+        }
+        if (readOnlyExternal) {
+            body.addView(TextView(widgetContext).apply {
+                text = getString(R.string.delete_unsupported_readonly)
+                textSize = tokens.dimensions.captionSp.toFloat()
+                setTextColor(tokens.colors.muted)
+                setPaddingRelative(dp(tokens.dimensions.spaceMd), dp(tokens.dimensions.spaceXs), dp(tokens.dimensions.spaceMd), 0)
+            })
         }
         cachedActionsSignature = types
     }
@@ -2927,7 +3092,7 @@ class MainActivity : Activity() {
             if (albumActionFolder != source.path || page != Page.ALBUM_ACTIONS ||
                 albumEditInProgress || photoVisibilityInProgress || photoFileOpInProgress) return@ensureWriteAccess
             albumEditInProgress = true
-            io.execute {
+            AppExecutors.submitWrite {
                 val result = albumFolders.change(source, destination)
                 runOnUiThread {
                     albumEditInProgress = false
@@ -2976,7 +3141,7 @@ class MainActivity : Activity() {
         staleCoverKeys.forEach { coverCache.remove(it) }
         albums.clear()
         albums.putAll(snapshot)
-        io.execute { galleryCache.save(snapshot) }
+        AppExecutors.submitWrite { galleryCache.save(snapshot) }
     }
 
     private fun remapAlbumPreferences(source: String, destination: String?) {
@@ -3610,8 +3775,8 @@ class MainActivity : Activity() {
         animateSlideInFromX(buildAlbumSelectionPage())
     }
 
-    private fun createAlbumSelectionRow(folder: String, currentSel: MutableSet<String>): MotionSwitchRow =
-        MotionSwitchRow(this, tokens, albumName(folder), folder in currentSel) { checked ->
+    private fun createAlbumSelectionRow(folder: String, currentSel: MutableSet<String>): MiniMotionSwitchRow =
+        ui.motionSwitchRow(albumName(folder), folder in currentSel) { checked ->
             val updated = homeSelectedFolders().toMutableSet()
             if (checked) updated.add(folder) else updated.remove(folder)
             currentSel.clear()
@@ -3666,10 +3831,17 @@ class MainActivity : Activity() {
         if (photoVisibilityInProgress || photoFileOpInProgress) return
         when (action) {
             PhotoAction.ROTATE -> { rotation = (rotation + 90f) % 360f; returnToViewer(invalidateCache = true) }
-            PhotoAction.DELETE -> ensureWriteAccess { confirmDelete() }
-            PhotoAction.COPY, PhotoAction.MOVE -> {
+            PhotoAction.DELETE -> confirmDelete()
+            PhotoAction.COPY -> {
                 pendingFileOp = action
-                ensureWriteAccess { showAlbumPicker() }
+                if (Build.VERSION.SDK_INT >= 29) showAlbumPicker() else ensureWriteAccess { showAlbumPicker() }
+            }
+            PhotoAction.MOVE -> {
+                pendingFileOp = action
+                val pic = viewerPics.getOrNull(viewerIndex)
+                val cap = pic?.let { mediaOps.deleteCapability(it.path) }
+                if (cap == ExternalDeleteCapability.DIRECT_FILE) ensureWriteAccess { showAlbumPicker() }
+                else showAlbumPicker()
             }
             PhotoAction.RENAME -> ensureWriteAccess { promptPhotoRename() }
             PhotoAction.SET_COVER -> setAsCover()
@@ -3723,7 +3895,7 @@ class MainActivity : Activity() {
         albums.putAll(mutation.snapshot)
         albumsSelectionDirty = true
         val snapshot = albums.mapValues { (_, items) -> items.toList() }
-        io.execute { galleryCache.save(snapshot) }
+        AppExecutors.submitWrite { galleryCache.save(snapshot) }
         if (refreshCurrentList) {
             when (page) {
                 Page.ALBUMS -> replaceAlbumsGrid()
@@ -3891,7 +4063,7 @@ class MainActivity : Activity() {
             return
         }
         photoVisibilityInProgress = true
-        io.execute {
+        AppExecutors.submitWrite {
             val result = if (hasWriteAccess()) photoVisibilityFiles.rename(target) else null
             runOnUiThread {
                 photoVisibilityInProgress = false
@@ -3938,7 +4110,7 @@ class MainActivity : Activity() {
                 return@ensureWriteAccess
             }
             photoVisibilityInProgress = true
-            io.execute {
+            AppExecutors.submitWrite {
                 val result = if (hasWriteAccess()) photoVisibilityFiles.change(target) else null
                 runOnUiThread {
                     photoVisibilityInProgress = false
@@ -3988,7 +4160,7 @@ class MainActivity : Activity() {
         albums.putAll(mutation.snapshot)
         albumsSelectionDirty = true
         val snapshot = albums.mapValues { (_, items) -> items.toList() }
-        io.execute { galleryCache.save(snapshot) }
+        AppExecutors.submitWrite { galleryCache.save(snapshot) }
         when (page) {
             Page.ALBUMS -> replaceAlbumsGrid()
             Page.PICK_ALBUM -> rebuildAlbumPicker()
@@ -4110,40 +4282,59 @@ class MainActivity : Activity() {
         val targetPic = viewerPics.getOrNull(viewerIndex) ?: return
         val targetPath = targetPic.path
         val targetFolder = targetPic.folder
-        dismissActiveDialog()
+        val cap = mediaOps.deleteCapability(targetPath)
+        if (cap == ExternalDeleteCapability.UNSUPPORTED_READ_ONLY || cap == ExternalDeleteCapability.UNSAFE) {
+            toast(getString(R.string.delete_unsupported_readonly))
+            return
+        }
         val dialog = ui.confirm(
             getString(R.string.delete_photo_title), getString(R.string.delete_photo_message),
             getString(R.string.action_delete), getString(R.string.cancel), destructive = true,
         ) {
             if (photoFileOpInProgress || albumEditInProgress || photoVisibilityInProgress) return@confirm
             photoFileOpInProgress = true
-            fileIo.execute {
-                val ok = mediaOps.delete(targetPath)
-                val keepEmptyAlbum = ok && targetFolder.isNotEmpty() && File(targetFolder, SIGNATURE).exists()
-                if (isFinishing || isDestroyed) return@execute
+            AppExecutors.submitWrite {
+                val outcome = mediaOps.deleteWithOutcome(targetPath)
+                val keepEmptyAlbum = outcome is DeleteOutcome.Deleted &&
+                    targetFolder.isNotEmpty() && File(targetFolder, SIGNATURE).exists()
+                if (isFinishing || isDestroyed) return@submitWrite
                 runOnUiThread {
-                    photoFileOpInProgress = false
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    if (ok) {
-                        toast(getString(R.string.photo_deleted))
-                        if (isExternal) {
-                            finish()
-                        } else {
-                            reconcileRemovedPhotoInViewer(
-                                removedPath = targetPath,
-                                removedFolder = targetFolder,
-                                keepEmptySourceAlbum = keepEmptyAlbum,
-                            )
+                    when (outcome) {
+                        DeleteOutcome.Deleted -> {
+                            photoFileOpInProgress = false
+                            toast(getString(R.string.photo_deleted))
+                            if (isExternal) {
+                                MiniHomeExit.finishWithoutTransition(this, removeTask = true)
+                            } else {
+                                reconcileRemovedPhotoInViewer(
+                                    removedPath = targetPath,
+                                    removedFolder = targetFolder,
+                                    keepEmptySourceAlbum = keepEmptyAlbum,
+                                )
+                            }
                         }
-                    } else toast(getString(R.string.photo_delete_failed))
+                        is DeleteOutcome.NeedsConfirmation -> {
+                            pendingDeletePic = targetPic
+                            try {
+                                @Suppress("DEPRECATION")
+                                startIntentSenderForResult(outcome.intentSender, deleteConsentRequestCode, null, 0, 0, 0)
+                            } catch (_: Exception) {
+                                pendingDeletePic = null
+                                photoFileOpInProgress = false
+                                toast(getString(R.string.photo_delete_failed))
+                            }
+                        }
+                        DeleteOutcome.Failed -> {
+                            photoFileOpInProgress = false
+                            toast(getString(R.string.photo_delete_failed))
+                        }
+                    }
                 }
             }
-        }.apply {
-            setOnDismissListener { if (activeDialog === this) activeDialog = null }
         }
-        attachDialogSwipeBack(dialog)
-        activeDialog = dialog
-        dialog.show()
+        MiniDialogSwipe.attach(dialog, tokens)
+        dialogHost.show(dialog)
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -4151,33 +4342,50 @@ class MainActivity : Activity() {
     // ══════════════════════════════════════════════════════════════════
 
     private val crownPages = CrownPageAccumulator(threshold = CROWN_PHOTO_PAGE_THRESHOLD)
-    private val crownDispatcher by lazy {
-        CrownDispatcher(mode = CrownMode.OPPO, pixelsPerUnit = currentCrownPixelsPerUnit())
-    }
+    private var crownDispatcher = CrownDispatcher(mode = CrownMode.STANDARD, pixelsPerUnit = 1f)
 
     private fun currentCrownPixelsPerUnit(): Float = (crownSensitivity * dp(3f)).coerceAtLeast(0.1f)
 
     private fun syncCrownTarget() {
-        crownDispatcher.pixelsPerUnit = currentCrownPixelsPerUnit()
-        crownDispatcher.target = if (!activityResumed || animating) null else when (page) {
+        val targetMode = crownMode
+        val ppu = currentCrownPixelsPerUnit()
+        if (crownDispatcher.mode != targetMode) {
+            crownDispatcher = CrownDispatcher(mode = targetMode, pixelsPerUnit = ppu)
+        } else {
+            crownDispatcher.pixelsPerUnit = ppu
+        }
+        crownDispatcher.target = if (!activityResumed || animating || dialogHost.isShowing) null else when (page) {
             Page.ALBUMS -> albumGrid
-            Page.SETTINGS -> settingsScroll
+            Page.SETTINGS, Page.SETTINGS_APPEARANCE, Page.SETTINGS_CROWN, Page.SETTINGS_LANGUAGE,
+            Page.SETTINGS_GALLERY, Page.SETTINGS_STORAGE, Page.ABOUT -> settingsScroll
             Page.ACTIONS, Page.ALBUM_ACTIONS -> actionsScroll
             Page.PICK_ALBUM -> pickerScroll
             Page.SELECT_ALBUMS -> selectScroll
             Page.VIEWER -> null
         }
+        if (crownDispatcher.target == null) crownDispatcher.reset()
     }
 
     @SuppressLint("InlinedApi")
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
-        if (e.action != MotionEvent.ACTION_SCROLL) return super.dispatchGenericMotionEvent(e)
+        if (e.actionMasked != MotionEvent.ACTION_SCROLL) return super.dispatchGenericMotionEvent(e)
+        if (dialogHost.isShowing) return false
         if (page == Page.VIEWER) {
-            var raw = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
-            if (raw == 0f) raw = e.getAxisValue(MotionEvent.AXIS_SCROLL)
-            if (raw == 0f) raw = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            val vertical = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            val rotary = if (e.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
+                e.getAxisValue(MotionEvent.AXIS_SCROLL)
+            } else 0f
+            val raw = when (crownMode) {
+                CrownMode.VERTICAL_WHEEL -> if (vertical.isFinite() && vertical != 0f) vertical else 0f
+                CrownMode.ROTARY_ENCODER -> if (rotary.isFinite() && rotary != 0f) rotary else 0f
+                CrownMode.STANDARD -> when {
+                    vertical.isFinite() && vertical != 0f -> vertical
+                    rotary.isFinite() && rotary != 0f -> rotary
+                    else -> 0f
+                }
+            }
             val delta = scaleCrownDelta(raw, crownSensitivity)
-            if (delta == 0f) return true
+            if (delta == 0f) return false
             val manga = mangaViewer
             if (manga != null) {
                 if (prefs.getBoolean("crownZoom", true)) manga.zoomBy(-delta * CROWN_ZOOM_FACTOR)
@@ -4262,7 +4470,7 @@ class MainActivity : Activity() {
         ui.row(title, subtitle, onClick = action)
 
     private fun switchCard(title: String, checked: Boolean, change: (Boolean) -> Unit): View =
-        MotionSwitchRow(this, tokens, title, checked, change)
+        ui.motionSwitchRow(title, checked, change)
 
     private fun crownSensitivityControl(): View = ui.seekRow(
         getString(R.string.crown_sensitivity), 0..19,
@@ -4275,10 +4483,11 @@ class MainActivity : Activity() {
     }
 
     private fun themeCard(): View {
-        val modes = listOf(ThemeMode.DARK, ThemeMode.LIGHT, ThemeMode.SYSTEM)
+        val modes = listOf(MiniThemeMode.DARK, MiniThemeMode.LIGHT, MiniThemeMode.SYSTEM)
+        val labels = listOf(R.string.theme_dark, R.string.theme_light, R.string.theme_system)
         val currentIndex = modes.indexOf(themeMode).coerceAtLeast(0)
         return ui.radioGroup(
-            options = modes.map { getString(it.labelRes) },
+            options = labels.map { getString(it) },
             selectedIndex = currentIndex,
         ) { index ->
             val mode = modes.getOrNull(index) ?: return@radioGroup
@@ -4294,106 +4503,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun attachDialogSwipeBack(dialog: Dialog) {
-        val contentHost = dialog.findViewById<ViewGroup>(android.R.id.content) ?: return
-        val card = contentHost.getChildAt(0) ?: return
-        if (card is GestureFrameLayout) return
-        contentHost.clipChildren = false
-        contentHost.clipToPadding = false
-        val cardLp = card.layoutParams
-        contentHost.removeView(card)
-        val dragFrame = MiniDragFrame(horizontal = true)
-        var settleAnimator: android.animation.ValueAnimator? = null
-        var dismissing = false
-        val gesture = GestureFrameLayout(this).apply {
-            clipChildren = false
-            clipToPadding = false
-            canDragEdge = { left -> left && !dismissing }
-            canDragLeftFullScreen = { false }
-            canDragRightFullScreen = { !dismissing }
-            onEdgeProgress = { dx ->
-                settleAnimator?.cancel()
-                settleAnimator = null
-                dragFrame.schedule(card, dx.coerceAtLeast(0f))
-            }
-            onEdgeRelease = { dx, velocityX, fromLeft, cancelled ->
-                dragFrame.flush()
-                val span = width.coerceAtLeast(1).toFloat()
-                val threshold = (span * 0.25f)
-                    .coerceIn(dp(EDGE_SWIPE_MIN_THRESHOLD_DP), dp(EDGE_SWIPE_MAX_THRESHOLD_DP))
-                val triggered = fromLeft && !cancelled && shouldTriggerEdgeSwipe(
-                    dx = dx,
-                    velocityX = velocityX,
-                    fromLeft = true,
-                    distanceThreshold = threshold,
-                    flingVelocity = dp(EDGE_SWIPE_FLING_VELOCITY_DP),
-                    minFlingDistance = dp(EDGE_SWIPE_FLING_MIN_DISTANCE_DP),
-                    cancelVelocity = dp(EDGE_SWIPE_CANCEL_VELOCITY_DP),
-                )
-                val startX = card.translationX
-                if (triggered) {
-                    dismissing = true
-                    val duration = MiniTransitions.settleDuration(
-                        remaining = span - startX,
-                        span = span,
-                        fullMs = tokens.motion.pageExitMs.toLong(),
-                        minMs = tokens.motion.minSettleMs.toLong(),
-                    )
-                    val cancelNow = {
-                        if (dialog.isShowing) {
-                            dialog.window?.setWindowAnimations(0)
-                            dialog.cancel()
-                        }
-                    }
-                    if (!MiniTransitions.isEnabled(this@MainActivity) || duration <= 0L) {
-                        cancelNow()
-                    } else {
-                        MiniTransitions.settle(
-                            card,
-                            horizontal = true,
-                            target = span,
-                            durationMs = duration,
-                            interpolator = MiniTransitions.interpolator(tokens.motion.enterEasing),
-                            onEnd = cancelNow,
-                        )
-                    }
-                } else {
-                    val duration = MiniTransitions.settleDuration(
-                        remaining = startX,
-                        span = span,
-                        fullMs = tokens.motion.pageExitMs.toLong(),
-                        minMs = tokens.motion.minSettleMs.toLong(),
-                    )
-                    if (!MiniTransitions.isEnabled(this@MainActivity) || duration <= 0L || abs(startX) < 0.5f) {
-                        card.translationX = 0f
-                    } else {
-                        settleAnimator = android.animation.ValueAnimator.ofFloat(startX, 0f).apply {
-                            this.duration = duration
-                            interpolator = MiniTransitions.interpolator(tokens.motion.standardEasing)
-                            addUpdateListener { card.translationX = it.animatedValue as Float }
-                            addListener(object : android.animation.AnimatorListenerAdapter() {
-                                override fun onAnimationEnd(animation: android.animation.Animator) {
-                                    if (settleAnimator === animation) settleAnimator = null
-                                }
-                            })
-                            start()
-                        }
-                    }
-                }
-            }
-            addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(v: View) = Unit
-                override fun onViewDetachedFromWindow(v: View) {
-                    settleAnimator?.cancel()
-                    settleAnimator = null
-                    dragFrame.cancel()
-                }
-            })
-            addView(card, FrameLayout.LayoutParams(-1, -2))
-        }
-        contentHost.addView(gesture, cardLp)
-    }
-
     private fun showMiniDialog(
         title: Int,
         message: Int? = null,
@@ -4402,7 +4511,6 @@ class MainActivity : Activity() {
         messageText: CharSequence? = null,
         onCancel: () -> Unit = {},
     ): Dialog {
-        dismissActiveDialog()
         val dialog = ui.dialog(
             title = getString(title),
             content = content,
@@ -4411,28 +4519,37 @@ class MainActivity : Activity() {
             style = MiniConfirmStyle.CARD,
             canceledOnTouchOutside = false,
         ).apply {
-            setOnCancelListener {
-                if (activeDialog === this) activeDialog = null
-                onCancel()
-            }
-            setOnDismissListener {
-                if (activeDialog === this) activeDialog = null
-            }
+            setOnCancelListener { onCancel() }
         }
-        attachDialogSwipeBack(dialog)
-        activeDialog = dialog
-        dialog.show()
+        MiniDialogSwipe.attach(dialog, tokens)
+        dialogHost.show(dialog)
         return dialog
     }
 
     private fun openReleases() {
+        val url = getString(R.string.updates_url)
         try {
             startActivity(releasesIntent())
         } catch (_: ActivityNotFoundException) {
-            toast(getString(R.string.updates_no_handler))
+            showNoBrowserDialog(url)
         } catch (_: SecurityException) {
-            toast(getString(R.string.updates_no_handler))
+            showNoBrowserDialog(url)
         }
+    }
+
+    private fun showNoBrowserDialog(url: String) {
+        showMiniDialog(
+            title = R.string.check_for_updates,
+            messageText = getString(R.string.updates_no_handler, url),
+            actions = listOf(
+                MiniAction(getString(R.string.copy_address), MiniButtonStyle.PRIMARY) {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.check_for_updates), url))
+                    toast(getString(R.string.copied))
+                },
+                MiniAction(getString(R.string.close), MiniButtonStyle.SECONDARY) {},
+            ),
+        )
     }
 
     private fun newAlbum() {
@@ -4450,7 +4567,7 @@ class MainActivity : Activity() {
                     }
                     dialogRef?.dismiss()
                     val dir = File(albumFolders.pictures, name)
-                    io.execute {
+                    AppExecutors.submitWrite {
                         val outcome = try {
                             if (!dir.mkdirs()) {
                                 if (dir.exists()) R.string.album_exists else R.string.album_create_failed
@@ -4481,12 +4598,15 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         saveCurrentMangaProgress()
-        dismissActiveDialog()
+        dialogHost.release()
         cancelViewerLoads(abortInFlight = true)
         clearViewerPrefetch()
         viewerPrefetchIo.shutdownNow()
         stableRoot.removeCallbacks(settingsWarmup)
-        cancelEdgeDragFrame()
+        stableRoot.removeCallbacks(actionsWarmup)
+        detailRequestRunnable?.let(detailRequestHandler::removeCallbacks)
+        detailRequestRunnable = null
+        stableRoot.cancelActiveDrag()
         clearEdgeUnderlay(returnToCache = false)
         unregisterBackCallback()
         crownDispatcher.target = null
